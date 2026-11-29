@@ -19,6 +19,18 @@
 
 或改用 Python 读取落盘 JSON（`json.loads(Path(...).read_text(encoding="utf-8"))`）；不要用 `chcp` 之外的“猜测编码”反复重试。
 
+## PDF 页面图（识图兜底）
+
+转换稿里勾选框/合并单元格/数字不可辨时，把该页渲染成 PNG 再看图核对：
+
+```text
+"<pythonExe>" -X utf8 "<scriptsDir>/bg_convert.py" --workspace "<workspaceRoot>" --project "<projectDir>" --file "<pdf 绝对路径或 sources/raw 文件名>" --pages "12,49" --dpi 110 --json
+```
+
+- 返回 `images[].path`（项目目录相对，如 `sources/pages/<源文件名>/p012.png`），用 `read_image` 打开；
+- `--pages` 支持 `12,49` 与 `12-15`；只为不确定的页渲图，不全量；
+- 仅支持 PDF；`.docx/.doc` 直接看转换稿。
+
 ## 常用脚本
 
 | 阶段 | 脚本 |

@@ -78,6 +78,11 @@ PDF_TABLE_RECHECK_BUDGET_SEC = 60.0
 PDF_LARGE_PDF_PAGES = 200
 #: manifest 中回退页名单最多保留条数（完整覆盖数据仍在 pageCoverage 里）
 PDF_FALLBACK_LIST_LIMIT = 50
+# 页面图（识图兜底）：按需把 PDF 指定页渲染成 PNG，供 Agent 看图核对转换不可辨之处
+PAGE_IMAGE_DIR_REL = "sources/pages"
+PAGE_IMAGE_DPI_DEFAULT = 110
+PAGE_IMAGE_DPI_MIN = 72
+PAGE_IMAGE_DPI_MAX = 200
 
 _HEADING_RE = re.compile(r"^(?:heading|标题)\s*([1-9])$", re.IGNORECASE)
 _BULLET_STYLES = ("list bullet", "list paragraph", "项目符号", "列表段落")
@@ -249,6 +254,22 @@ _SYMBOL_MAP: dict[str, str] = {
     "2610": "☐",
 }
 _CHECKBOX_GLYPHS = set("☑☐☒□✓√×✗◻◼")
+#: PDF 文本层里的 Wingdings/Symbol 私有区字符（U+E000–U+F8FF）
+_PUA_RE = re.compile(r"[\ue000-\uf8ff]")
+
+
+def _map_pua_symbols(text: str, stats: dict[str, int]) -> str:
+    """把 PDF 文本层的私有区字符按 docx `w:sym` 同一张表映射成可见符号。"""
+    def replace(match: re.Match[str]) -> str:
+        code = f"{ord(match.group(0)):04x}"
+        mapped = _SYMBOL_MAP.get(code)
+        if mapped:
+            stats["symbolsMapped"] = int(stats.get("symbolsMapped") or 0) + 1
+            return mapped
+        stats["symbolsUnmapped"] = int(stats.get("symbolsUnmapped") or 0) + 1
+        return match.group(0)
+
+    return _PUA_RE.sub(replace, text)
 
 
 def _local_name(tag: str) -> str:
@@ -1235,6 +1256,13 @@ def _pdf_to_markdown(path: Path) -> dict[str, Any]:
     coverage = _pdf_page_coverage(markdown, page_texts)
     markdown = coverage["markdown"]
     warnings.extend(coverage["warnings"])
+    # 私有区符号（Wingdings/Symbol 复选框等）映射成可见字符；映射不到的保留并在 warnings 里计数
+    symbol_stats: dict[str, int] = {"symbolsMapped": 0, "symbolsUnmapped": 0}
+    markdown = _map_pua_symbols(markdown, symbol_stats)
+    if symbol_stats["symbolsMapped"]:
+        warnings.append(f"pdf_symbols_mapped:{symbol_stats['symbolsMapped']}")
+    if symbol_stats["symbolsUnmapped"]:
+        warnings.append(f"pdf_symbols_unmapped:{symbol_stats['symbolsUnmapped']}")
     tables = _count_tables(markdown)
     tables, table_recheck, recheck_warnings = _recheck_tables(path, page_count, coverage["fallbackPages"], tables)
     warnings.extend(recheck_warnings)
@@ -1258,6 +1286,103 @@ def _pdf_to_markdown(path: Path) -> dict[str, Any]:
         "fallbackNote": coverage["fallbackNote"],
         "tableRecheck": table_recheck,
         "pdfQuality": quality,
+        "symbolsMapped": symbol_stats["symbolsMapped"],
+        "symbolsUnmapped": symbol_stats["symbolsUnmapped"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 页面图（识图兜底）：按需把 PDF 指定页渲染成 PNG
+# ---------------------------------------------------------------------------
+def _parse_pages(raw: str) -> list[int]:
+    """解析 `12,49` / `12-15` / `12 49` 形式的页码列表（去重升序）。"""
+    pages: set[int] = set()
+    for token in re.split(r"[,\s，、;；]+", str(raw or "")):
+        token = token.strip()
+        if not token:
+            continue
+        match = re.fullmatch(r"(\d+)\s*[-–~—]\s*(\d+)", token)
+        if match:
+            start, end = int(match.group(1)), int(match.group(2))
+            if start < 1 or end < start:
+                raise errors.BgError(errors.E_USAGE, f"页码范围不合法：{token}", hint="写成 12,49 或 12-15")
+            pages.update(range(start, end + 1))
+            continue
+        if not token.isdigit():
+            raise errors.BgError(errors.E_USAGE, f"页码不合法：{token}", hint="写成 12,49 或 12-15")
+        if int(token) >= 1:
+            pages.add(int(token))
+    if not pages:
+        raise errors.BgError(errors.E_USAGE, "缺少页码", hint="用 --pages 12,49 或 --pages 12-15 指定要渲染的页")
+    return sorted(pages)
+
+
+def _resolve_page_source(project_dir: Path, raw: str) -> Path:
+    """定位要渲染的 PDF：绝对/相对路径优先，其次按 manifest 的源文件名回查 sources/raw/。"""
+    candidate = Path(str(raw)).expanduser()
+    if not candidate.is_absolute():
+        candidate = project_dir / candidate
+    if candidate.is_file():
+        return candidate.resolve()
+    name = Path(str(raw)).name
+    stem = Path(name).stem
+    for entry in load_manifest(project_dir).get("files") or []:
+        if not isinstance(entry, Mapping):
+            continue
+        names = [str(entry.get("sourceName") or ""), Path(str(entry.get("rawCopyPath") or "")).name]
+        if name not in names and stem not in [Path(item).stem for item in names if item]:
+            continue
+        for key in ("rawCopyPath", "sourcePath"):
+            relative = str(entry.get(key) or "")
+            target = project_dir / relative if relative else None
+            if target is not None and target.is_file():
+                return target.resolve()
+    raise errors.BgError(
+        errors.E_NOT_FOUND,
+        f"找不到要渲染的源文件：{raw}",
+        hint="传原件绝对路径，或项目 manifest 里的源文件名（如多包-pdf-xxx.pdf）",
+    )
+
+
+def render_page_images(project_dir: Path, source: Path, pages: list[int], dpi: int = PAGE_IMAGE_DPI_DEFAULT) -> dict[str, Any]:
+    """把 PDF 指定页渲染成 PNG（`sources/pages/<stem>/pNNN.png`），供 Agent 识图核对。"""
+    project_dir = project_dir.resolve()
+    if source.suffix.lower() != ".pdf":
+        raise errors.BgError(
+            errors.E_USAGE,
+            f"页面图只支持 PDF：{source.name}",
+            hint=".docx/.doc 直接看转换稿；确需看版式时把原件另存为 PDF 再渲染",
+        )
+    import fitz  # PyMuPDF
+
+    dpi = max(PAGE_IMAGE_DPI_MIN, min(int(dpi), PAGE_IMAGE_DPI_MAX))
+    out_dir = project_dir / PAGE_IMAGE_DIR_REL / _safe_stem(source.name)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    images: list[dict[str, Any]] = []
+    with fitz.open(str(source)) as document:
+        total = document.page_count
+        for page_no in pages:
+            if page_no > total:
+                raise errors.BgError(errors.E_USAGE, f"页码超出范围：{page_no} > 共 {total} 页", hint=f"页码在 1–{total} 之间")
+            pix = document[page_no - 1].get_pixmap(dpi=dpi)
+            target = out_dir / f"p{page_no:03d}.png"
+            pix.save(str(target))
+            images.append(
+                {
+                    "page": page_no,
+                    "path": paths.rel_posix(project_dir, target),
+                    "width": pix.width,
+                    "height": pix.height,
+                    "bytes": target.stat().st_size,
+                }
+            )
+    return {
+        "ok": True,
+        "command": "page_images",
+        "source": paths.rel_posix(project_dir, source),
+        "totalPages": total,
+        "dpi": dpi,
+        "images": images,
     }
 
 
@@ -2081,6 +2206,30 @@ def run_selftest() -> dict[str, Any]:
         ):
             raise AssertionError(f"大 PDF 表格复核抽样计划不正确：{sampled_plan}")
         checks.append("pdf_table_recheck_plan")
+        pua_stats: dict[str, int] = {"symbolsMapped": 0, "symbolsUnmapped": 0}
+        mapped = _map_pua_symbols("☑\uf0fe不允许□\uf0a8允许\ue123", pua_stats)
+        if mapped != "☑☑不允许□□允许\ue123" or pua_stats != {"symbolsMapped": 2, "symbolsUnmapped": 1}:
+            raise AssertionError(f"PDF 私有区符号映射不正确：{mapped!r} {pua_stats}")
+        checks.append("pua_symbol_mapping")
+        if pdf_available:
+            rendered = render_page_images(project_dir, pdf_path.resolve(), _parse_pages("1"), dpi=72)
+            image_rel = str((rendered.get("images") or [{}])[0].get("path") or "")
+            image_path = project_dir / image_rel
+            if not image_rel or not image_path.is_file() or image_path.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
+                raise AssertionError(f"页面图未生成：{rendered}")
+            try:
+                render_page_images(project_dir, docx_path.resolve(), [1])
+                raise AssertionError("非 PDF 渲染页面图未报错")
+            except errors.BgError as exc:
+                if exc.code != errors.E_USAGE:
+                    raise AssertionError(f"非 PDF 渲染错误码不正确：{exc.code}")
+            try:
+                _parse_pages("abc")
+                raise AssertionError("非法页码未报错")
+            except errors.BgError as exc:
+                if exc.code != errors.E_USAGE:
+                    raise AssertionError(f"非法页码错误码不正确：{exc.code}")
+            checks.append("page_images")
 
         # 幂等：未变化 → skipped，md mtime 不变
         before_mtime = docx_md.stat().st_mtime
@@ -2166,6 +2315,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--force", action="store_true", help="忽略未变化判定，强制重新转换")
     parser.add_argument("--no-backup", dest="no_backup", action="store_true", help="不创建 sources/.backup-<ts>/")
     parser.add_argument("--no-copy-raw", dest="no_copy_raw", action="store_true", help="不把原件复制到 sources/raw/（默认复制，保证项目自包含）")
+    parser.add_argument("--pages", help="识图兜底：把 PDF 指定页渲染成 PNG（如 12,49 或 12-15），需同时用 --file 指定 PDF")
+    parser.add_argument("--dpi", type=int, default=PAGE_IMAGE_DPI_DEFAULT, help=f"页面图分辨率（{PAGE_IMAGE_DPI_MIN}–{PAGE_IMAGE_DPI_MAX}，默认 {PAGE_IMAGE_DPI_DEFAULT}）")
     return parser
 
 
@@ -2178,6 +2329,21 @@ def handle(args: Any) -> dict[str, Any]:
     workspace, project_dir = state_lib.resolve_project_context(args.project, args.workspace)
     if getattr(args, "list_mode", False):
         return list_manifest(project_dir)
+    if getattr(args, "pages", None):
+        raw_sources = list(getattr(args, "files", None) or []) + list(getattr(args, "files_alias", None) or [])
+        flattened = [item.strip() for chunk in raw_sources for item in str(chunk).split(",") if item.strip()]
+        if len(flattened) != 1:
+            raise errors.BgError(
+                errors.E_USAGE,
+                "渲染页面图需要且只需要一个 PDF 源文件",
+                hint='用 --file "<pdf 绝对路径>" --pages 12,49',
+            )
+        return render_page_images(
+            project_dir,
+            _resolve_page_source(project_dir, flattened[0]),
+            _parse_pages(str(args.pages)),
+            int(getattr(args, "dpi", PAGE_IMAGE_DPI_DEFAULT) or PAGE_IMAGE_DPI_DEFAULT),
+        )
     raw_files = list(getattr(args, "files", None) or []) + list(getattr(args, "files_alias", None) or [])
     files = _normalize_files(raw_files)
     if getattr(args, "check", False):

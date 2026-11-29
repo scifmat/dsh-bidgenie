@@ -2,6 +2,20 @@
 
 本文件记录 `dsh-bidgenie` 每个对外发布版本的变更。版本号规则见开发工作区 `docs/BidGenie-版本号与发布计划-20261128.md`；历史以 git tag + 本文件为准。
 
+## [0.1.0-alpha.5] - 2026-11-29
+
+转换保真与「识图兜底」：PDF 复选框不再丢、不可辨内容可以先看图核对再记录。
+
+### Added
+
+- `bg_convert.py --pages "12,49" [--dpi 110]`：把 PDF 指定页渲染成 `sources/pages/<源文件名>/pNNN.png`，返回 `images[].path`，供 Agent 用图片核对转换不可辨之处（仅 PDF，只渲指定页，不写 md、不改 manifest）。
+- PDF 符号映射：文本层 Wingdings/Symbol 私有区字符（`U+F0FE`=☑、`U+F0A8`=□ 等）按 docx `w:sym` 同一张表映射成可见符号；warnings 新增 `pdf_symbols_mapped:<n>` / `pdf_symbols_unmapped:<n>`，manifest 记 `symbolsMapped/symbolsUnmapped`。
+- `bg-extract` 技能新增识图兜底规则（§5.1）：转换不可辨先渲图看图，看得清按图写值并标「已核对页面图（第 N 页）」；看不清或图文矛盾才照录 + 标注 + 需用户确认；回退页同样先看图。无硬校验、不阻断流程。
+
+### Changed
+
+- `CONTRACT.md §10.1`、`skills/bidgenie/references/cli.md` 同步 `--pages` 与符号映射说明。
+
 ## [0.1.0-alpha.4] - 2026-11-28
 
 README / 发布资料更新（无功能变更）。
