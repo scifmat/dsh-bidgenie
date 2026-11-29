@@ -201,9 +201,10 @@ python bg_convert.py --workspace <ws> --project <projectDir> --file <pdf 绝对�
 - PDF 页面级增强（转换时自动执行，分页对不上时整段跳过并记 `pdf_page_chunks_unmatched`）：
   - 正文按页重排并插入 `<!-- page: N -->` 页标（替代 pymupdf4llm 的 `-----` 分隔符）；
   - 剔除跨页重复页眉页脚与纯页码行，记 `pdf_furniture_removed:<n>`；
-  - `|Col1|Col2|…` 占位表：正文对得上整表重建（`pdf_tables_rebuilt`）、只修表头（`pdf_tables_header_fixed`）、无表可换还原为段落（`pdf_tables_flattened`）；重建表带 `<!-- table pN -->` 溯源标；
+  - `|ColN|` 占位表头（可在任意列、可跨合并列）：正文对得上整表重建（`pdf_tables_rebuilt`）、只修表头列名（`pdf_tables_header_fixed`）、列名解析不到时留空（`pdf_tables_header_blanked`）、假表格还原为段落（`pdf_tables_flattened`）；重建表带 `<!-- table pN -->` 溯源标；
   - 内嵌图落 `sources/assets/pdf-<stem>/pNNN-kk.<ext>`（<4KB 跳过、跨页高频 logo/水印跳过），md 以 `![第 N 页图 k](../assets/pdf-<stem>/…)` 引用（该路径以 `sources/converted/` 为基准），记 `pdf_images_extracted:<n>`；manifest `images` 记数量。Agent 分类复制成 `sources/NN-*.md` 后需把 `](../assets/` 改成 `](assets/`。
-- manifest 新增转换统计字段：`images`、`tablesRebuilt`、`tablesHeaderFixed`、`tablesFlattened`、`furnitureRemoved`、`symbolsMapped`、`symbolsUnmapped`（非该类型文件为 0）。
+- manifest 新增转换统计字段：`images`、`tablesRebuilt`、`tablesHeaderFixed`、`tablesHeaderBlanked`、`tablesFlattened`、`furnitureRemoved`、`symbolsMapped`、`symbolsUnmapped`、`checkboxesPreserved`（非该类型文件为 0）；PDF 符号映射出的 ☑/□ 计入 `checkboxesPreserved`。
+- 同一文件内容（hash 相同）换路径重转时按 hash 归并 manifest 条目，复用原 `convertedPath` 并清理失联转出稿，不产生 `-2` 之类的重复条目。
 - 输出：`<project>/sources/converted/<原文件名>.md`；原件默认复制到 `<project>/sources/raw/<原文件名>`（`--no-copy-raw` 关闭）；`<project>/sources/conversion-manifest.json`：
   `{schemaVersion, generatedAt, converter, files:[{sourcePath, sourceName, sourceType, sizeBytes, convertedPath, rawCopyPath, mdChars, headings, tables, warnings, status, symbolsMapped, symbolsUnmapped}], sources:[...同 files 数据]}`, `sources[]` 为 PRD 7.6/T2 guard 兼容别名；`rawCopyPath` 为项目目录相对 POSIX 路径（如 `sources/raw/x.pdf`），复制失败时为空并在 `warnings` 记 `raw_copy_failed:<原因>`
 - 依赖：`plugin/pylibs`（`_lib/deps.ensure_dependency_path()`）；不允许联网/改源文件。

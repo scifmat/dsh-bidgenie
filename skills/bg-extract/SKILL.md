@@ -47,7 +47,7 @@ description: BidGenie 招标文件关键信息提取（F3，人读模板版 v4�
   另有 `tableRecheck.mode=sampled`（>60 页大文件抽样复核）与 `pdf_table_recheck_large_pdf:` warning。
   涉及这些页的数字/条款，提取时须在备注标「关键数据仅来自回退文本（第 N 页）」，并在 F3 汇报中显式提示用户核对 PDF 原件（见 §5.1）。
 - 转换稿版式信息（PDF）：正文按页分段并带 `<!-- page: N -->` 页标；warnings 另见
-  `pdf_tables_rebuilt:<n>`（占位表已按 PDF 重建）、`pdf_tables_header_fixed:<n>`（只修了表头）、
+  `pdf_tables_rebuilt:<n>`（占位表已按 PDF 重建）、`pdf_tables_header_fixed:<n>`（只修了表头列名）、`pdf_tables_header_blanked:<n>`（列名解析不到、已留空）、
   `pdf_tables_flattened:<n>`（假表格已还原为段落）、`pdf_furniture_removed:<n>`（页眉页脚已去）、
   `pdf_images_extracted:<n>`（内嵌图已落盘）。内嵌图在 `sources/assets/pdf-<源文件名>/`，
   转换稿里以 `![第 N 页图 k](../assets/…)` 引用；涉及图纸/截图/证书的内容用 `read_image` 看图，不要只看文字。

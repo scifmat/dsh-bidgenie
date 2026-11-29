@@ -90,7 +90,7 @@ PDF_IMAGE_MIN_BYTES = 4096
 PDF_IMAGE_DECOR_RATIO = 0.3
 _PAGE_SEP_RE = re.compile(r"(?m)^\s*-{3,}\s*$")
 _PAGE_NUMBER_RE = re.compile(r"^\s*\**\s*\d{1,4}\s*\**\s*$")
-_PLACEHOLDER_TABLE_RE = re.compile(r"^\|(?:\s*Col\d+\s*\|)+")
+_PLACEHOLDER_CELL_RE = re.compile(r"\|\s*Col\d+\s*\|")
 
 _HEADING_RE = re.compile(r"^(?:heading|标题)\s*([1-9])$", re.IGNORECASE)
 _BULLET_STYLES = ("list bullet", "list paragraph", "项目符号", "列表段落")
@@ -273,6 +273,8 @@ def _map_pua_symbols(text: str, stats: dict[str, int]) -> str:
         mapped = _SYMBOL_MAP.get(code)
         if mapped:
             stats["symbolsMapped"] = int(stats.get("symbolsMapped") or 0) + 1
+            if mapped in _CHECKBOX_GLYPHS:
+                stats["checkboxesPreserved"] = int(stats.get("checkboxesPreserved") or 0) + 1
             return mapped
         stats["symbolsUnmapped"] = int(stats.get("symbolsUnmapped") or 0) + 1
         return match.group(0)
@@ -1384,10 +1386,36 @@ def _split_table_cells(line: str) -> list[str]:
     return [cell.strip() for cell in line.strip().strip("|").split("|")]
 
 
+def _resolve_col_cells(cells: list[str], rows: list[list[str]]) -> tuple[list[str], bool]:
+    """把表头里的 `ColN` 占位替换成 PDF 表头/子表头的真实列名；拿不到就留空。
+
+    返回 (新表头, 是否全部占位都解决)：
+    - 优先取同一列的表头文字，其次取第二行（合并单元格的子表头）；
+    - 两边都空或仍像占位时留空（不编造列名）。
+    """
+    header_row = rows[0] if rows else []
+    sub_row = rows[1] if len(rows) > 1 else []
+    resolved: list[str] = []
+    for index, cell in enumerate(cells):
+        if not re.fullmatch(r"Col\d+", cell.strip()):
+            resolved.append(cell)
+            continue
+        value = ""
+        for candidate in (header_row[index] if index < len(header_row) else "", sub_row[index] if index < len(sub_row) else ""):
+            if candidate and not re.fullmatch(r"Col\d+", candidate.strip()):
+                value = candidate
+                break
+        resolved.append(value)
+    return resolved, False
+
+
 def _rebuild_placeholder_tables(path: Path, chunks: list[str]) -> tuple[list[str], dict[str, int], list[str]]:
-    """修 `|Col1|Col2|…` 占位表：正文对得上就整表重建，对不上就只换表头（不丢行、不丢字）。"""
+    """修 `|ColN|` 占位表：整表重建 / 只换表头列名 / 清空占位列 / 假表格还原段落。
+
+    ColN 可能出现在表头任意列（不只是首列），也可能横跨合并单元格的多列，按列逐个解析。
+    """
     warnings: list[str] = []
-    stats = {"tablesRebuilt": 0, "tablesHeaderFixed": 0, "tablesFlattened": 0}
+    stats = {"tablesRebuilt": 0, "tablesHeaderFixed": 0, "tablesHeaderBlanked": 0, "tablesFlattened": 0}
     try:
         import pdfplumber
     except Exception:  # noqa: BLE001 - 缺依赖时跳过并记录
@@ -1396,23 +1424,21 @@ def _rebuild_placeholder_tables(path: Path, chunks: list[str]) -> tuple[list[str
         with pdfplumber.open(str(path)) as pdf:
             for index, chunk in enumerate(chunks):
                 lines = chunk.splitlines()
-                blocks = [item for item in _md_table_blocks(lines) if _PLACEHOLDER_TABLE_RE.match(lines[item[0]].strip())]
+                blocks = [item for item in _md_table_blocks(lines) if _PLACEHOLDER_CELL_RE.search(lines[item[0]])]
                 if not blocks:
                     continue
-                candidates: list[tuple[list[list[str]], set[str]]] = []
+                candidates: list[list[list[str]]] = []
                 if index < len(pdf.pages):
                     for table in pdf.pages[index].extract_tables() or []:
                         rows = [[re.sub(r"\s+", " ", str(cell or "")).strip() for cell in row] for row in table]
-                        if len(rows) < 2:
-                            continue
-                        candidates.append((rows, _cjk_set(" ".join(" ".join(row) for row in rows[1:]))))
+                        if len(rows) >= 2:
+                            candidates.append(rows)
                 edited = list(lines)
                 offset = 0
                 for start, end in blocks:
                     start += offset
                     end += offset
                     block = edited[start:end]
-                    has_separator = len(block) >= 2 and re.match(r"^\|[\s:|-]+\|$", block[1].strip()) is not None
                     if len(block) <= 2:
                         # 只有占位表头（+分隔行）：正文被误判成表格，降级为段落，保住文字
                         text = " ".join(cell for line in block for cell in _split_table_cells(line))
@@ -1420,60 +1446,40 @@ def _rebuild_placeholder_tables(path: Path, chunks: list[str]) -> tuple[list[str
                         stats["tablesFlattened"] += 1
                         offset += 1 - len(block)
                         continue
-                    placeholder_cells = _split_table_cells(block[0])
-                    stray = [cell for cell in placeholder_cells if cell and not re.fullmatch(r"Col\d+", cell)]
-                    body_cjk = _cjk_set(" ".join(block[2:])) if has_separator else _cjk_set(" ".join(block))
-                    if not has_separator:
-                        text = " ".join(cell for line in block for cell in _split_table_cells(line))
-                        replacement = [re.sub(r"\s+", " ", text).strip()]
-                        edited[start:end] = replacement
-                        stats["tablesFlattened"] += 1
-                        offset += len(replacement) - len(block)
-                        continue
-                    columns = len(_split_table_cells(block[1]))
-                    best: tuple[float, list[list[str]] | None] = (0.0, None)
-                    for rows, body in candidates:
-                        if not body or not body_cjk:
+                    header_cells = _split_table_cells(block[0])
+                    has_separator = re.match(r"^\|[\s:|-]+\|$", block[1].strip()) is not None
+                    body = block[2:] if has_separator else block[1:]
+                    columns = len(header_cells)
+                    body_cjk = _cjk_set(" ".join(body))
+                    best_ratio = 0.0
+                    best_rows: list[list[str]] | None = None
+                    for rows in candidates:
+                        if max(len(row) for row in rows) != columns:
                             continue
-                        ratio = len(body_cjk & body) / len(body_cjk)
-                        if ratio > best[0]:
-                            best = (ratio, rows)
-                    ratio, rows = best
-                    block_cjk = _cjk_set(" ".join(block))
-                    outside_cjk = _cjk_set(chunk) - block_cjk
-                    rebuilt_cjk = _cjk_set(" ".join(" ".join(row) for row in rows)) if rows else set()
-                    already_in_prose = bool(rebuilt_cjk) and len(rebuilt_cjk & outside_cjk) / len(rebuilt_cjk) >= 0.7
-                    row_guard = rows is not None and len(rows) <= max(3, int(len(block) * 1.5))
-                    if rows is not None and ratio >= 0.8 and not already_in_prose and row_guard:
-                        stray_squash = {re.sub(r"\s+", "", cell) for cell in stray if cell}
-                        cleaned_rows = [
-                            ["" if re.sub(r"\s+", "", cell) in stray_squash else cell for cell in row]
-                            for row in rows
-                        ]
-                        gfm = _table_to_gfm(cleaned_rows)
+                        cand_cjk = _cjk_set(" ".join(" ".join(row) for row in rows[1:]))
+                        if not cand_cjk or not body_cjk:
+                            continue
+                        ratio = len(body_cjk & cand_cjk) / len(body_cjk)
+                        if ratio > best_ratio:
+                            best_ratio, best_rows = ratio, rows
+                    if best_rows is not None and best_ratio >= 0.6:
+                        gfm = _table_to_gfm([row[:] for row in best_rows])
                         if gfm:
-                            replacement = [f"<!-- table p{index + 1} -->", "", gfm, ""]
-                            if stray:
-                                replacement = [re.sub(r"\s+", " ", " ".join(stray)).strip(), ""] + replacement
-                            edited[start:end] = replacement
+                            edited[start:end] = [f"<!-- table p{index + 1} -->", "", gfm, ""]
                             stats["tablesRebuilt"] += 1
-                            offset += len(replacement) - len(block)
+                            offset += 4 - len(block)
                             continue
-                    header_cells: list[str] = []
-                    if rows is not None:
-                        header_cells = [cell for cell in rows[0][:columns]]
-                    if len(header_cells) < columns:
-                        header_cells += [""] * (columns - len(header_cells))
-                    stray_squash = {re.sub(r"\s+", "", cell) for cell in stray if cell}
-                    header_cells = ["" if re.sub(r"\s+", "", cell) in stray_squash else cell for cell in header_cells]
-                    if rows is not None:
-                        replacement = [_gfm_header(header_cells)] if any(header_cells) else ["|" + "|".join([""] * columns) + "|"]
-                        if stray:
-                            replacement = [re.sub(r"\s+", " ", " ".join(stray)).strip(), ""] + replacement
-                        edited[start] = replacement[0]
-                        edited[start + 1 : start + 1] = replacement[1:]
-                        stats["tablesHeaderFixed"] += 1
-                        offset += len(replacement) - 1
+                    if best_rows is not None:
+                        resolved, _ = _resolve_col_cells(header_cells, best_rows)
+                        if resolved != header_cells:
+                            edited[start] = _gfm_header(resolved)
+                            if any(resolved):
+                                stats["tablesHeaderFixed"] += 1
+                            else:
+                                stats["tablesHeaderBlanked"] += 1
+                            continue
+                    stats["tablesHeaderBlanked"] += 1
+                    edited[start] = _gfm_header(["" if re.fullmatch(r"Col\d+", cell.strip()) else cell for cell in header_cells])
                 chunks[index] = "\n".join(edited).strip("\n")
     except Exception as exc:  # noqa: BLE001 - 表格重建失败只降级，不阻断转换
         warnings.append(f"pdf_table_rebuild_failed:{type(exc).__name__}")
@@ -1481,6 +1487,7 @@ def _rebuild_placeholder_tables(path: Path, chunks: list[str]) -> tuple[list[str
     warning_names = {
         "tablesRebuilt": "pdf_tables_rebuilt",
         "tablesHeaderFixed": "pdf_tables_header_fixed",
+        "tablesHeaderBlanked": "pdf_tables_header_blanked",
         "tablesFlattened": "pdf_tables_flattened",
     }
     for key, name in warning_names.items():
@@ -1542,7 +1549,7 @@ def _enhance_pdf_markdown(
 ) -> dict[str, Any]:
     """页面级增强总入口：分页 → 页眉页脚清理 → 占位表重建 → 图片落地 → 回填页标。"""
     warnings: list[str] = []
-    stats: dict[str, int] = {"tablesRebuilt": 0, "tablesHeaderFixed": 0, "tablesFlattened": 0, "images": 0, "furnitureRemoved": 0}
+    stats: dict[str, int] = {"tablesRebuilt": 0, "tablesHeaderFixed": 0, "tablesHeaderBlanked": 0, "tablesFlattened": 0, "images": 0, "furnitureRemoved": 0}
     chunks = _pdf_page_chunks(markdown, page_texts)
     if chunks is None:
         warnings.append("pdf_page_chunks_unmatched")
@@ -1555,6 +1562,7 @@ def _enhance_pdf_markdown(
     warnings.extend(rebuild_warnings)
     stats["tablesRebuilt"] = int(table_stats.get("tablesRebuilt") or 0)
     stats["tablesHeaderFixed"] = int(table_stats.get("tablesHeaderFixed") or 0)
+    stats["tablesHeaderBlanked"] = int(table_stats.get("tablesHeaderBlanked") or 0)
     stats["tablesFlattened"] = int(table_stats.get("tablesFlattened") or 0)
     if project_dir is not None:
         try:
@@ -1609,7 +1617,7 @@ def _pdf_to_markdown(path: Path, project_dir: Path | None = None) -> dict[str, A
     markdown = coverage["markdown"]
     warnings.extend(coverage["warnings"])
     # 私有区符号（Wingdings/Symbol 复选框等）映射成可见字符；映射不到的保留并在 warnings 里计数
-    symbol_stats: dict[str, int] = {"symbolsMapped": 0, "symbolsUnmapped": 0}
+    symbol_stats: dict[str, int] = {"symbolsMapped": 0, "symbolsUnmapped": 0, "checkboxesPreserved": 0}
     markdown = _map_pua_symbols(markdown, symbol_stats)
     if symbol_stats["symbolsMapped"]:
         warnings.append(f"pdf_symbols_mapped:{symbol_stats['symbolsMapped']}")
@@ -1634,6 +1642,7 @@ def _pdf_to_markdown(path: Path, project_dir: Path | None = None) -> dict[str, A
         "images": int((enhance.get("stats") or {}).get("images") or 0),
         "tablesRebuilt": int((enhance.get("stats") or {}).get("tablesRebuilt") or 0),
         "tablesHeaderFixed": int((enhance.get("stats") or {}).get("tablesHeaderFixed") or 0),
+        "tablesHeaderBlanked": int((enhance.get("stats") or {}).get("tablesHeaderBlanked") or 0),
         "tablesFlattened": int((enhance.get("stats") or {}).get("tablesFlattened") or 0),
         "furnitureRemoved": int((enhance.get("stats") or {}).get("furnitureRemoved") or 0),
         "textChars": text_chars,
@@ -1648,6 +1657,7 @@ def _pdf_to_markdown(path: Path, project_dir: Path | None = None) -> dict[str, A
         "pdfQuality": quality,
         "symbolsMapped": symbol_stats["symbolsMapped"],
         "symbolsUnmapped": symbol_stats["symbolsUnmapped"],
+        "checkboxesPreserved": symbol_stats["checkboxesPreserved"],
     }
 
 
@@ -1979,11 +1989,20 @@ def convert_files(
             source_type = source.suffix.lower().lstrip(".")
             used_types.add(source_type)
             source_hash = _sha256_file(source)
-            relative = planned_paths.get(source_key) or _allocate_converted_path(project_dir, source, manifest)
+            existing = existing_map.get(source_key)
+            if existing is None:
+                # 同一文件内容的 raw 副本 / 换了路径重转：按 hash 归并，不新增重复条目
+                for candidate_entry in existing_map.values():
+                    if str(candidate_entry.get("hash") or "") == source_hash:
+                        existing = candidate_entry
+                        break
+            planned_relative = None
+            if existing is not None and existing.get("convertedPath"):
+                planned_relative = str(existing["convertedPath"])
+            relative = planned_paths.get(source_key) or planned_relative or _allocate_converted_path(project_dir, source, manifest)
             planned_paths[source_key] = relative
             target = project_dir / relative
             raw_copy_path, raw_copy_warning = _copy_raw_source(project_dir, source, source_hash) if copy_raw else ("", "")
-            existing = existing_map.get(source_key)
             entry: dict[str, Any] = {
                 "sourcePath": source_key,
                 "sourceName": source.name,
@@ -1997,6 +2016,7 @@ def convert_files(
                 "images": int(existing.get("images") or 0) if existing else 0,
                 "tablesRebuilt": int(existing.get("tablesRebuilt") or 0) if existing else 0,
                 "tablesHeaderFixed": int(existing.get("tablesHeaderFixed") or 0) if existing else 0,
+                "tablesHeaderBlanked": int(existing.get("tablesHeaderBlanked") or 0) if existing else 0,
                 "tablesFlattened": int(existing.get("tablesFlattened") or 0) if existing else 0,
                 "furnitureRemoved": int(existing.get("furnitureRemoved") or 0) if existing else 0,
                 "textboxCount": int(existing.get("textboxCount") or 0) if existing else 0,
@@ -2123,6 +2143,7 @@ def convert_files(
                     "images": int(outcome.get("images") or 0),
                     "tablesRebuilt": int(outcome.get("tablesRebuilt") or 0),
                     "tablesHeaderFixed": int(outcome.get("tablesHeaderFixed") or 0),
+                    "tablesHeaderBlanked": int(outcome.get("tablesHeaderBlanked") or 0),
                     "tablesFlattened": int(outcome.get("tablesFlattened") or 0),
                     "furnitureRemoved": int(outcome.get("furnitureRemoved") or 0),
                     "textboxCount": int(outcome.get("textboxCount") or 0),
@@ -2172,6 +2193,34 @@ def convert_files(
     for entry in results:
         merged[str(entry["sourcePath"])] = entry
     ordered = [merged[key] for key in merged]
+    # 同一文件内容（hash 相同）只保留一条：优先本次写入的条目，其次最新转换的
+    fresh_paths = {str(entry["sourcePath"]) for entry in results}
+    kept_by_hash: dict[str, dict[str, Any]] = {}
+    deduped: list[dict[str, Any]] = []
+    for entry in ordered:
+        digest = str(entry.get("hash") or "")
+        if not digest:
+            deduped.append(entry)
+            continue
+        previous = kept_by_hash.get(digest)
+        if previous is None:
+            kept_by_hash[digest] = entry
+            deduped.append(entry)
+            continue
+        keep_new = str(entry.get("sourcePath")) in fresh_paths and str(previous.get("sourcePath")) not in fresh_paths
+        if keep_new:
+            deduped.remove(previous)
+            kept_by_hash[digest] = entry
+            deduped.append(entry)
+            stale_path = str(previous.get("convertedPath") or "")
+        else:
+            stale_path = str(entry.get("convertedPath") or "")
+        if stale_path and stale_path.startswith(CONVERTED_DIR_REL + "/") and stale_path not in {str(item.get("convertedPath") or "") for item in deduped}:
+            try:
+                (project_dir / stale_path).unlink()
+            except OSError:
+                pass
+    ordered = deduped
     converters = _converter_table(used_types)
     generated_at = paths.iso_now()
     # PRD 7.6 / T2 guard 读取 `sources[]`；CONTRACT §10.1 以 `files[]` 为准。
@@ -2574,9 +2623,9 @@ def run_selftest() -> dict[str, Any]:
         ):
             raise AssertionError(f"大 PDF 表格复核抽样计划不正确：{sampled_plan}")
         checks.append("pdf_table_recheck_plan")
-        pua_stats: dict[str, int] = {"symbolsMapped": 0, "symbolsUnmapped": 0}
+        pua_stats: dict[str, int] = {"symbolsMapped": 0, "symbolsUnmapped": 0, "checkboxesPreserved": 0}
         mapped = _map_pua_symbols("☑\uf0fe不允许□\uf0a8允许\ue123", pua_stats)
-        if mapped != "☑☑不允许□□允许\ue123" or pua_stats != {"symbolsMapped": 2, "symbolsUnmapped": 1}:
+        if mapped != "☑☑不允许□□允许\ue123" or pua_stats != {"symbolsMapped": 2, "symbolsUnmapped": 1, "checkboxesPreserved": 2}:
             raise AssertionError(f"PDF 私有区符号映射不正确：{mapped!r} {pua_stats}")
         checks.append("pua_symbol_mapping")
         if pdf_available:
