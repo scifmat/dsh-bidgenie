@@ -83,6 +83,14 @@ PAGE_IMAGE_DIR_REL = "sources/pages"
 PAGE_IMAGE_DPI_DEFAULT = 110
 PAGE_IMAGE_DPI_MIN = 72
 PAGE_IMAGE_DPI_MAX = 200
+# PDF 页面级增强：页眉页脚清理 / 占位表结构重建 / 内嵌图片落地
+PDF_FURNITURE_MAX_CHARS = 40
+PDF_FURNITURE_MIN_RATIO = 0.5
+PDF_IMAGE_MIN_BYTES = 4096
+PDF_IMAGE_DECOR_RATIO = 0.3
+_PAGE_SEP_RE = re.compile(r"(?m)^\s*-{3,}\s*$")
+_PAGE_NUMBER_RE = re.compile(r"^\s*\**\s*\d{1,4}\s*\**\s*$")
+_PLACEHOLDER_TABLE_RE = re.compile(r"^\|(?:\s*Col\d+\s*\|)+")
 
 _HEADING_RE = re.compile(r"^(?:heading|标题)\s*([1-9])$", re.IGNORECASE)
 _BULLET_STYLES = ("list bullet", "list paragraph", "项目符号", "列表段落")
@@ -1224,7 +1232,351 @@ def _pdf_page_coverage(markdown: str, page_texts: list[str]) -> dict[str, Any]:
     }
 
 
-def _pdf_to_markdown(path: Path) -> dict[str, Any]:
+# ---------------------------------------------------------------------------
+# PDF 页面级增强：页眉页脚清理 / 占位表结构重建 / 内嵌图片落地
+# ---------------------------------------------------------------------------
+def _chunk_page_ratio(chunk: str, page_texts: list[str]) -> float:
+    """块内容与最匹配页面的 CJK 字符重叠率（判断该块是否对应某一页）。"""
+    chunk_cjk = set(re.findall(r"[\u4e00-\u9fff]", chunk))
+    if not chunk_cjk:
+        return 0.0
+    best = 0.0
+    for text in page_texts:
+        page_cjk = set(re.findall(r"[\u4e00-\u9fff]", text))
+        if not page_cjk:
+            continue
+        best = max(best, len(chunk_cjk & page_cjk) / len(page_cjk))
+    return best
+
+
+def _pdf_page_chunks(markdown: str, page_texts: list[str]) -> list[str] | None:
+    """按 `-----` 分页符把 md 切成与 PDF 页一一对应的块；对不上返回 None（跳过增强，不冒险改文）。"""
+    pages = len(page_texts)
+    if pages == 0:
+        return None
+    parts = _PAGE_SEP_RE.split(markdown)
+    if len(parts) == pages + 1:
+        if not parts[-1].strip():
+            parts = parts[:-1]
+        elif not parts[0].strip() or _chunk_page_ratio(parts[0], page_texts) < 0.5:
+            parts = parts[1:]  # 开头多出的块（封面重复块/空块）
+        else:
+            # 末尾多出的块（转换器追加的回退文本附录等）：并回最后一页，不丢内容
+            parts[-2] = parts[-2].rstrip() + "\n\n" + parts[-1].strip()
+            parts = parts[:-1]
+    if len(parts) != pages:
+        return None
+    matched = 0
+    for chunk, text in zip(parts, page_texts):
+        page_cjk = set(re.findall(r"[\u4e00-\u9fff]", text))
+        if not page_cjk:
+            matched += 1
+            continue
+        chunk_cjk = set(re.findall(r"[\u4e00-\u9fff]", chunk))
+        if len(page_cjk & chunk_cjk) / len(page_cjk) >= 0.5:
+            matched += 1
+    if matched < pages * 0.6:
+        return None
+    return parts
+
+
+def _clean_page_furniture(chunks: list[str]) -> tuple[list[str], int, int]:
+    """剔除跨页重复的页眉页脚与纯页码行；返回 (新块, 命中行数, 被剔除的重复行种类数)。"""
+    total = len(chunks)
+    if total < 3:
+        return chunks, 0, 0
+    threshold = max(3, int(total * PDF_FURNITURE_MIN_RATIO))
+    counter: Any = {}
+    prefix_counter: Any = {}
+    for chunk in chunks:
+        seen: set[str] = set()
+        for line in chunk.splitlines():
+            text = line.strip()
+            if not text or len(text) > PDF_FURNITURE_MAX_CHARS:
+                continue
+            if text.startswith(("|", "#", "![", "<")):
+                continue
+            seen.add(text)
+            suffix = re.match(r"^(.*?)\s*\**\s*\d{1,4}\s*\**$", text)
+            if suffix and suffix.group(1):
+                prefix_counter[suffix.group(1).strip()] = prefix_counter.get(suffix.group(1).strip(), 0) + 1
+        for text in seen:
+            counter[text] = counter.get(text, 0) + 1
+    furniture = {text for text, count in counter.items() if count >= threshold}
+    repeated_prefixes = {text for text, count in prefix_counter.items() if count >= threshold}
+    removed = 0
+    for index, chunk in enumerate(chunks):
+        kept: list[str] = []
+        for line in chunk.splitlines():
+            text = line.strip()
+            if not text:
+                kept.append(line)
+                continue
+            if text in furniture or _PAGE_NUMBER_RE.match(text):
+                removed += 1
+                continue
+            suffix = re.match(r"^(.*?)\s*\**\s*\d{1,4}\s*\**$", text)
+            if suffix and suffix.group(1).strip() in repeated_prefixes:
+                removed += 1
+                continue
+            kept.append(line)
+        chunks[index] = "\n".join(kept).strip("\n")
+    return chunks, removed, len(furniture) + len(repeated_prefixes)
+
+
+def _table_to_gfm(rows: list[list[Any]]) -> str:
+    """pdfplumber 表格行 → GFM 表格（首行作表头，清理空白行/列与合并单元格重复值）。"""
+    normalized: list[list[str]] = []
+    for row in rows:
+        cells = [re.sub(r"\s+", " ", str(cell or "")).strip().replace("|", "\\|") for cell in row]
+        # 合并单元格在 pdfplumber 里会按列重复同一段文字：只保留首个，其余留空，避免重复内容
+        previous = ""
+        for index, cell in enumerate(cells):
+            if cell and cell == previous:
+                cells[index] = ""
+            else:
+                previous = cell
+        normalized.append(cells)
+    while normalized and not any(normalized[-1]):
+        normalized.pop()
+    while normalized and normalized[0] and not any(normalized[0]):
+        normalized.pop(0)
+    if len(normalized) < 2:
+        return ""
+    width = max(len(row) for row in normalized)
+    if width < 2:
+        return ""
+    normalized = [row + [""] * (width - len(row)) for row in normalized]
+    header, body = normalized[0], normalized[1:]
+    if not any(header):
+        header = [f"列{i + 1}" for i in range(width)]
+    lines = ["| " + " | ".join(header) + " |", "|" + "|".join(["---"] * width) + "|"]
+    for row in body:
+        lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines)
+
+
+def _md_table_blocks(lines: list[str]) -> list[tuple[int, int]]:
+    """返回 md 中连续 `|` 行块的 [start, end) 列表。"""
+    blocks: list[tuple[int, int]] = []
+    index = 0
+    while index < len(lines):
+        if lines[index].strip().startswith("|"):
+            end = index
+            while end < len(lines) and lines[end].strip().startswith("|"):
+                end += 1
+            blocks.append((index, end))
+            index = end
+        else:
+            index += 1
+    return blocks
+
+
+def _cjk_set(text: str) -> set[str]:
+    return set(re.findall(r"[\u4e00-\u9fff]", text))
+
+
+def _gfm_header(cells: list[str]) -> str:
+    return "| " + " | ".join(cells) + " |"
+
+
+def _split_table_cells(line: str) -> list[str]:
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+def _rebuild_placeholder_tables(path: Path, chunks: list[str]) -> tuple[list[str], dict[str, int], list[str]]:
+    """修 `|Col1|Col2|…` 占位表：正文对得上就整表重建，对不上就只换表头（不丢行、不丢字）。"""
+    warnings: list[str] = []
+    stats = {"tablesRebuilt": 0, "tablesHeaderFixed": 0, "tablesFlattened": 0}
+    try:
+        import pdfplumber
+    except Exception:  # noqa: BLE001 - 缺依赖时跳过并记录
+        return chunks, stats, ["pdf_table_rebuild_skipped:pdfplumber_missing"]
+    try:
+        with pdfplumber.open(str(path)) as pdf:
+            for index, chunk in enumerate(chunks):
+                lines = chunk.splitlines()
+                blocks = [item for item in _md_table_blocks(lines) if _PLACEHOLDER_TABLE_RE.match(lines[item[0]].strip())]
+                if not blocks:
+                    continue
+                candidates: list[tuple[list[list[str]], set[str]]] = []
+                if index < len(pdf.pages):
+                    for table in pdf.pages[index].extract_tables() or []:
+                        rows = [[re.sub(r"\s+", " ", str(cell or "")).strip() for cell in row] for row in table]
+                        if len(rows) < 2:
+                            continue
+                        candidates.append((rows, _cjk_set(" ".join(" ".join(row) for row in rows[1:]))))
+                edited = list(lines)
+                offset = 0
+                for start, end in blocks:
+                    start += offset
+                    end += offset
+                    block = edited[start:end]
+                    has_separator = len(block) >= 2 and re.match(r"^\|[\s:|-]+\|$", block[1].strip()) is not None
+                    if len(block) <= 2:
+                        # 只有占位表头（+分隔行）：正文被误判成表格，降级为段落，保住文字
+                        text = " ".join(cell for line in block for cell in _split_table_cells(line))
+                        edited[start:end] = [re.sub(r"\s+", " ", text).strip()]
+                        stats["tablesFlattened"] += 1
+                        offset += 1 - len(block)
+                        continue
+                    placeholder_cells = _split_table_cells(block[0])
+                    stray = [cell for cell in placeholder_cells if cell and not re.fullmatch(r"Col\d+", cell)]
+                    body_cjk = _cjk_set(" ".join(block[2:])) if has_separator else _cjk_set(" ".join(block))
+                    if not has_separator:
+                        text = " ".join(cell for line in block for cell in _split_table_cells(line))
+                        replacement = [re.sub(r"\s+", " ", text).strip()]
+                        edited[start:end] = replacement
+                        stats["tablesFlattened"] += 1
+                        offset += len(replacement) - len(block)
+                        continue
+                    columns = len(_split_table_cells(block[1]))
+                    best: tuple[float, list[list[str]] | None] = (0.0, None)
+                    for rows, body in candidates:
+                        if not body or not body_cjk:
+                            continue
+                        ratio = len(body_cjk & body) / len(body_cjk)
+                        if ratio > best[0]:
+                            best = (ratio, rows)
+                    ratio, rows = best
+                    block_cjk = _cjk_set(" ".join(block))
+                    outside_cjk = _cjk_set(chunk) - block_cjk
+                    rebuilt_cjk = _cjk_set(" ".join(" ".join(row) for row in rows)) if rows else set()
+                    already_in_prose = bool(rebuilt_cjk) and len(rebuilt_cjk & outside_cjk) / len(rebuilt_cjk) >= 0.7
+                    row_guard = rows is not None and len(rows) <= max(3, int(len(block) * 1.5))
+                    if rows is not None and ratio >= 0.8 and not already_in_prose and row_guard:
+                        stray_squash = {re.sub(r"\s+", "", cell) for cell in stray if cell}
+                        cleaned_rows = [
+                            ["" if re.sub(r"\s+", "", cell) in stray_squash else cell for cell in row]
+                            for row in rows
+                        ]
+                        gfm = _table_to_gfm(cleaned_rows)
+                        if gfm:
+                            replacement = [f"<!-- table p{index + 1} -->", "", gfm, ""]
+                            if stray:
+                                replacement = [re.sub(r"\s+", " ", " ".join(stray)).strip(), ""] + replacement
+                            edited[start:end] = replacement
+                            stats["tablesRebuilt"] += 1
+                            offset += len(replacement) - len(block)
+                            continue
+                    header_cells: list[str] = []
+                    if rows is not None:
+                        header_cells = [cell for cell in rows[0][:columns]]
+                    if len(header_cells) < columns:
+                        header_cells += [""] * (columns - len(header_cells))
+                    stray_squash = {re.sub(r"\s+", "", cell) for cell in stray if cell}
+                    header_cells = ["" if re.sub(r"\s+", "", cell) in stray_squash else cell for cell in header_cells]
+                    if rows is not None:
+                        replacement = [_gfm_header(header_cells)] if any(header_cells) else ["|" + "|".join([""] * columns) + "|"]
+                        if stray:
+                            replacement = [re.sub(r"\s+", " ", " ".join(stray)).strip(), ""] + replacement
+                        edited[start] = replacement[0]
+                        edited[start + 1 : start + 1] = replacement[1:]
+                        stats["tablesHeaderFixed"] += 1
+                        offset += len(replacement) - 1
+                chunks[index] = "\n".join(edited).strip("\n")
+    except Exception as exc:  # noqa: BLE001 - 表格重建失败只降级，不阻断转换
+        warnings.append(f"pdf_table_rebuild_failed:{type(exc).__name__}")
+        return chunks, stats, warnings
+    warning_names = {
+        "tablesRebuilt": "pdf_tables_rebuilt",
+        "tablesHeaderFixed": "pdf_tables_header_fixed",
+        "tablesFlattened": "pdf_tables_flattened",
+    }
+    for key, name in warning_names.items():
+        if stats[key]:
+            warnings.append(f"{name}:{stats[key]}")
+    return chunks, stats, warnings
+
+
+def _extract_pdf_images(path: Path, project_dir: Path, stem: str) -> tuple[dict[int, list[str]], dict[str, int]]:
+    """把 PDF 内嵌图片落到 sources/assets/pdf-<stem>/；返回 {页号: [md 相对路径]} 与统计。"""
+    import fitz  # PyMuPDF
+
+    stats = {"images": 0, "decorativeSkipped": 0, "smallSkipped": 0}
+    per_page: dict[int, list[str]] = {}
+    with fitz.open(str(path)) as document:
+        pages = document.page_count
+        occurrences: dict[int, int] = {}
+        for page in document:
+            for image in page.get_images(full=True):
+                xref = int(image[0])
+                occurrences[xref] = occurrences.get(xref, 0) + 1
+        limit = max(2, int(pages * PDF_IMAGE_DECOR_RATIO))
+        decorative = {xref for xref, count in occurrences.items() if count > limit}
+        stats["decorativeSkipped"] = len(decorative)
+        assets_dir = project_dir / ASSETS_DIR_REL / f"pdf-{stem}"
+        for page_no, page in enumerate(document, start=1):
+            for index, image in enumerate(page.get_images(full=True), start=1):
+                xref = int(image[0])
+                if xref in decorative:
+                    continue
+                try:
+                    info = document.extract_image(xref)
+                except Exception:  # noqa: BLE001 - 单张图失败跳过
+                    continue
+                blob = info.get("image") or b""
+                if len(blob) < PDF_IMAGE_MIN_BYTES:
+                    stats["smallSkipped"] += 1
+                    continue
+                extension = str(info.get("ext") or "png").lower()
+                if extension not in IMAGE_EXTS:
+                    extension = "png"
+                assets_dir.mkdir(parents=True, exist_ok=True)
+                name = f"p{page_no:03d}-{index:02d}.{extension}"
+                try:
+                    (assets_dir / name).write_bytes(blob)
+                except OSError:
+                    continue
+                per_page.setdefault(page_no, []).append(f"../assets/pdf-{stem}/{name}")
+                stats["images"] += 1
+    return per_page, stats
+
+
+def _enhance_pdf_markdown(
+    path: Path,
+    project_dir: Path | None,
+    stem: str,
+    markdown: str,
+    page_texts: list[str],
+) -> dict[str, Any]:
+    """页面级增强总入口：分页 → 页眉页脚清理 → 占位表重建 → 图片落地 → 回填页标。"""
+    warnings: list[str] = []
+    stats: dict[str, int] = {"tablesRebuilt": 0, "tablesHeaderFixed": 0, "tablesFlattened": 0, "images": 0, "furnitureRemoved": 0}
+    chunks = _pdf_page_chunks(markdown, page_texts)
+    if chunks is None:
+        warnings.append("pdf_page_chunks_unmatched")
+        return {"markdown": markdown, "warnings": warnings, "stats": stats}
+    chunks, furniture, furniture_kinds = _clean_page_furniture(chunks)
+    stats["furnitureRemoved"] = furniture
+    if furniture:
+        warnings.append(f"pdf_furniture_removed:{furniture}")
+    chunks, table_stats, rebuild_warnings = _rebuild_placeholder_tables(path, chunks)
+    warnings.extend(rebuild_warnings)
+    stats["tablesRebuilt"] = int(table_stats.get("tablesRebuilt") or 0)
+    stats["tablesHeaderFixed"] = int(table_stats.get("tablesHeaderFixed") or 0)
+    stats["tablesFlattened"] = int(table_stats.get("tablesFlattened") or 0)
+    if project_dir is not None:
+        try:
+            per_page, image_stats = _extract_pdf_images(path, project_dir, stem)
+        except Exception as exc:  # noqa: BLE001 - 图片落地失败只降级
+            warnings.append(f"pdf_image_extract_failed:{type(exc).__name__}")
+            per_page = {}
+            image_stats = {"images": 0}
+        if per_page:
+            for page_no, links in per_page.items():
+                if 1 <= page_no <= len(chunks):
+                    labels = "\n".join(f"![第 {page_no} 页图 {i}]({link})" for i, link in enumerate(links, start=1))
+                    chunks[page_no - 1] = chunks[page_no - 1].rstrip() + "\n\n" + labels
+            stats["images"] = int(image_stats.get("images") or 0)
+            warnings.append(f"pdf_images_extracted:{stats['images']}")
+            if image_stats.get("decorativeSkipped"):
+                warnings.append(f"pdf_images_decorative_skipped:{image_stats['decorativeSkipped']}")
+    parts = [f"<!-- page: {index + 1} -->\n\n{chunk.strip()}" for index, chunk in enumerate(chunks)]
+    return {"markdown": "\n\n".join(parts).strip() + "\n", "warnings": warnings, "stats": stats}
+
+
+def _pdf_to_markdown(path: Path, project_dir: Path | None = None) -> dict[str, Any]:
     import fitz  # PyMuPDF
 
     warnings: list[str] = []
@@ -1263,6 +1615,10 @@ def _pdf_to_markdown(path: Path) -> dict[str, Any]:
         warnings.append(f"pdf_symbols_mapped:{symbol_stats['symbolsMapped']}")
     if symbol_stats["symbolsUnmapped"]:
         warnings.append(f"pdf_symbols_unmapped:{symbol_stats['symbolsUnmapped']}")
+    # 页面级增强：页眉页脚清理 / 占位表重建 / 内嵌图片落地（分页对不上时自动跳过）
+    enhance = _enhance_pdf_markdown(path, project_dir, _safe_stem(path.name), markdown, page_texts)
+    markdown = enhance["markdown"]
+    warnings.extend(enhance["warnings"])
     tables = _count_tables(markdown)
     tables, table_recheck, recheck_warnings = _recheck_tables(path, page_count, coverage["fallbackPages"], tables)
     warnings.extend(recheck_warnings)
@@ -1275,7 +1631,11 @@ def _pdf_to_markdown(path: Path) -> dict[str, Any]:
         "warnings": warnings,
         "headings": _count_headings(markdown),
         "tables": tables,
-        "images": 0,
+        "images": int((enhance.get("stats") or {}).get("images") or 0),
+        "tablesRebuilt": int((enhance.get("stats") or {}).get("tablesRebuilt") or 0),
+        "tablesHeaderFixed": int((enhance.get("stats") or {}).get("tablesHeaderFixed") or 0),
+        "tablesFlattened": int((enhance.get("stats") or {}).get("tablesFlattened") or 0),
+        "furnitureRemoved": int((enhance.get("stats") or {}).get("furnitureRemoved") or 0),
         "textChars": text_chars,
         "pages": page_count,
         "pageCoverage": coverage["pageCoverage"],
@@ -1413,7 +1773,7 @@ def _convert_one(project_dir: Path, source: Path, work_dir: Path, per_file_timeo
         result["converter"] = "Word COM → python-docx"
         return result
     if source_type == "pdf":
-        result = _run_with_timeout(_pdf_to_markdown, per_file_timeout, source)
+        result = _run_with_timeout(_pdf_to_markdown, per_file_timeout, source, project_dir)
         result["converter"] = f"pymupdf4llm {_version('pymupdf4llm')} (PyMuPDF {_version('PyMuPDF')})"
         return result
     if source_type in ("md", "txt"):
@@ -1635,6 +1995,10 @@ def convert_files(
                 "headings": int(existing.get("headings") or 0) if existing else 0,
                 "tables": int(existing.get("tables") or 0) if existing else 0,
                 "images": int(existing.get("images") or 0) if existing else 0,
+                "tablesRebuilt": int(existing.get("tablesRebuilt") or 0) if existing else 0,
+                "tablesHeaderFixed": int(existing.get("tablesHeaderFixed") or 0) if existing else 0,
+                "tablesFlattened": int(existing.get("tablesFlattened") or 0) if existing else 0,
+                "furnitureRemoved": int(existing.get("furnitureRemoved") or 0) if existing else 0,
                 "textboxCount": int(existing.get("textboxCount") or 0) if existing else 0,
                 "textboxChars": int(existing.get("textboxChars") or 0) if existing else 0,
                 "symbolsMapped": int(existing.get("symbolsMapped") or 0) if existing else 0,
@@ -1757,6 +2121,10 @@ def convert_files(
                     "tables": int(outcome.get("tables") or 0),
                     "pageCoverage": outcome.get("pageCoverage") or [],
                     "images": int(outcome.get("images") or 0),
+                    "tablesRebuilt": int(outcome.get("tablesRebuilt") or 0),
+                    "tablesHeaderFixed": int(outcome.get("tablesHeaderFixed") or 0),
+                    "tablesFlattened": int(outcome.get("tablesFlattened") or 0),
+                    "furnitureRemoved": int(outcome.get("furnitureRemoved") or 0),
                     "textboxCount": int(outcome.get("textboxCount") or 0),
                     "textboxChars": int(outcome.get("textboxChars") or 0),
                     "symbolsMapped": int(outcome.get("symbolsMapped") or 0),

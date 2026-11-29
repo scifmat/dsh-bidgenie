@@ -46,6 +46,11 @@ description: BidGenie 招标文件关键信息提取（F3，人读模板版 v4�
   `key_data_from_fallback_only:<n>`、`pdf_pages_fallback:<n>` 时表示**该页结构化内容（表格/版式）由纯文本回退补齐**；
   另有 `tableRecheck.mode=sampled`（>60 页大文件抽样复核）与 `pdf_table_recheck_large_pdf:` warning。
   涉及这些页的数字/条款，提取时须在备注标「关键数据仅来自回退文本（第 N 页）」，并在 F3 汇报中显式提示用户核对 PDF 原件（见 §5.1）。
+- 转换稿版式信息（PDF）：正文按页分段并带 `<!-- page: N -->` 页标；warnings 另见
+  `pdf_tables_rebuilt:<n>`（占位表已按 PDF 重建）、`pdf_tables_header_fixed:<n>`（只修了表头）、
+  `pdf_tables_flattened:<n>`（假表格已还原为段落）、`pdf_furniture_removed:<n>`（页眉页脚已去）、
+  `pdf_images_extracted:<n>`（内嵌图已落盘）。内嵌图在 `sources/assets/pdf-<源文件名>/`，
+  转换稿里以 `![第 N 页图 k](../assets/…)` 引用；涉及图纸/截图/证书的内容用 `read_image` 看图，不要只看文字。
 - 模板就绪：`{{TEMPLATES}}/extraction/_template-manifest.json`（v2，`templateVersion 2.x`）+ 9 个模板正文；缺失 → 停止并如实告知「提取模板尚未随包提供」，不伪造。
 - 模板读法：每个模板读「提取指引」「提取清单」「**输出示例**」三部分；**输出格式只以「输出示例」为准**，清单只用于字段覆盖自检。
 - 05 实质性应标资料按包拆分，单包建议 1500–4000 字；多包人员/车辆/承诺必须逐包分行导致超长时，按包分节保留可读性，并在 F3 汇报说明（不为了字数压缩而丢信息）。

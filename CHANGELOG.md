@@ -11,10 +11,15 @@
 - `bg_convert.py --pages "12,49" [--dpi 110]`：把 PDF 指定页渲染成 `sources/pages/<源文件名>/pNNN.png`，返回 `images[].path`，供 Agent 用图片核对转换不可辨之处（仅 PDF，只渲指定页，不写 md、不改 manifest）。
 - PDF 符号映射：文本层 Wingdings/Symbol 私有区字符（`U+F0FE`=☑、`U+F0A8`=□ 等）按 docx `w:sym` 同一张表映射成可见符号；warnings 新增 `pdf_symbols_mapped:<n>` / `pdf_symbols_unmapped:<n>`，manifest 记 `symbolsMapped/symbolsUnmapped`。
 - `bg-extract` 技能新增识图兜底规则（§5.1）：转换不可辨先渲图看图，看得清按图写值并标「已核对页面图（第 N 页）」；看不清或图文矛盾才照录 + 标注 + 需用户确认；回退页同样先看图。无硬校验、不阻断流程。
+- PDF 页面级增强（转换时自动执行）：
+  - 正文按页重排并插入 `<!-- page: N -->` 页标（替代 `-----` 分隔符），方便按页核对与识图；
+  - 剔除跨页重复页眉页脚与纯页码行（`pdf_furniture_removed:<n>`）；
+  - `|Col1|Col2|…` 占位表按 PDF 重建（`pdf_tables_rebuilt`）、只修表头（`pdf_tables_header_fixed`）、假表格还原为段落（`pdf_tables_flattened`），重建表带 `<!-- table pN -->` 溯源标；
+  - PDF 内嵌图落盘到 `sources/assets/pdf-<源文件名>/`，md 以 `![第 N 页图 k](../assets/…)` 引用（`pdf_images_extracted:<n>`，manifest `images` 计数）；小于 4KB 的碎片与跨页高频 logo/水印跳过。
 
 ### Changed
 
-- `CONTRACT.md §10.1`、`skills/bidgenie/references/cli.md` 同步 `--pages` 与符号映射说明。
+- `CONTRACT.md §10.1`、`skills/bidgenie/references/cli.md` 同步 `--pages`、符号映射与页面级增强（页标、表格重建、图片落地、manifest 统计字段）说明。
 
 ## [0.1.0-alpha.4] - 2026-11-28
 

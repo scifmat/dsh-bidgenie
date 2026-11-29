@@ -198,6 +198,12 @@ python bg_convert.py --workspace <ws> --project <projectDir> --file <pdf 绝对�
 - 输入：`.docx`（python-docx 解析标题/段落/表格→md）、`.doc`（Word COM 转 docx 再解析；无 Word/COM → `E_DEP_MISSING` 降级提示）、`.pdf`（pymupdf4llm 转 md）、`.md`/`.txt`（复制/直转）；其他格式 → `E_USAGE`。
 - PDF 符号：文本层私有区字符（Wingdings/Symbol 复选框等）按 docx `w:sym` 同一张表映射成 `☑/☐/□/✓/✗/√/×`；映射不到的保留原字符并计 `symbolsUnmapped`，warnings 记 `pdf_symbols_mapped:<n>` / `pdf_symbols_unmapped:<n>`。
 - 页面图（`--pages`）：仅 PDF，把指定页渲染为 `<project>/sources/pages/<源文件名>/pNNN.png`（`--dpi` 72–200，默认 110），返回 `{ok, command:"page_images", source, totalPages, dpi, images:[{page, path, width, height, bytes}]}`；`path` 为项目目录相对 POSIX 路径。供 Agent 对转换不可辨处识图核对，不写 md、不改 manifest。
+- PDF 页面级增强（转换时自动执行，分页对不上时整段跳过并记 `pdf_page_chunks_unmatched`）：
+  - 正文按页重排并插入 `<!-- page: N -->` 页标（替代 pymupdf4llm 的 `-----` 分隔符）；
+  - 剔除跨页重复页眉页脚与纯页码行，记 `pdf_furniture_removed:<n>`；
+  - `|Col1|Col2|…` 占位表：正文对得上整表重建（`pdf_tables_rebuilt`）、只修表头（`pdf_tables_header_fixed`）、无表可换还原为段落（`pdf_tables_flattened`）；重建表带 `<!-- table pN -->` 溯源标；
+  - 内嵌图落 `sources/assets/pdf-<stem>/pNNN-kk.<ext>`（<4KB 跳过、跨页高频 logo/水印跳过），md 以 `![第 N 页图 k](../assets/pdf-<stem>/…)` 引用，记 `pdf_images_extracted:<n>`；manifest `images` 记数量。
+- manifest 新增转换统计字段：`images`、`tablesRebuilt`、`tablesHeaderFixed`、`tablesFlattened`、`furnitureRemoved`、`symbolsMapped`、`symbolsUnmapped`（非该类型文件为 0）。
 - 输出：`<project>/sources/converted/<原文件名>.md`；原件默认复制到 `<project>/sources/raw/<原文件名>`（`--no-copy-raw` 关闭）；`<project>/sources/conversion-manifest.json`：
   `{schemaVersion, generatedAt, converter, files:[{sourcePath, sourceName, sourceType, sizeBytes, convertedPath, rawCopyPath, mdChars, headings, tables, warnings, status, symbolsMapped, symbolsUnmapped}], sources:[...同 files 数据]}`, `sources[]` 为 PRD 7.6/T2 guard 兼容别名；`rawCopyPath` 为项目目录相对 POSIX 路径（如 `sources/raw/x.pdf`），复制失败时为空并在 `warnings` 记 `raw_copy_failed:<原因>`
 - 依赖：`plugin/pylibs`（`_lib/deps.ensure_dependency_path()`）；不允许联网/改源文件。
