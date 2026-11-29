@@ -796,9 +796,21 @@ def _docx_to_markdown(path: Path, project_dir: Path) -> dict[str, Any]:
         ]
         warnings.append(f"merged_cells_flattened_details_truncated:{len(merged_details) - 20}")
     markdown = "\n".join(lines).strip("\n") + "\n"
+    # P2-4（2026-11-29 验收）：表格结构/形状丢失不改变 quality（文本保真口径），单列复核提示，
+    # 避免「quality=good」被误读为「表格结构无损」。
+    review_hints: list[str] = []
+    if stats["mergedCellsFlattened"] > 50:
+        review_hints.append(
+            f"表格合并单元格 {stats['mergedCellsFlattened']} 处已展平，表头/合计行建议人工复核"
+        )
+    if unsupported_shapes:
+        review_hints.append(f"{unsupported_shapes} 个形状非图片/文本框，未提取，原文内容需人工核对")
+    if embedded_objects:
+        review_hints.append(f"{embedded_objects} 个嵌入对象未提取，需人工确认是否含关键内容")
     return {
         "markdown": markdown,
         "warnings": sorted(set(warnings)),
+        "reviewHints": review_hints,
         "headings": headings,
         "tables": tables,
         "images": images,
@@ -2154,6 +2166,7 @@ def convert_files(
                     "mergedCellsFlattened": int(outcome.get("mergedCellsFlattened") or 0),
                     "unsupportedShapes": int(outcome.get("unsupportedShapes") or 0),
                     "warnings": warnings,
+                    "reviewHints": list(outcome.get("reviewHints") or []),
                     "status": "converted",
                     "quality": quality,
                     "convertedAt": paths.iso_now(),

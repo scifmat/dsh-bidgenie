@@ -948,22 +948,26 @@ def subtype_mismatch_message(source_text: str, expected_subtype: str) -> str:
     return f"大纲 subtype={expected}，但 .mmd 首行类型为 {actual}；请改图源或回大纲修正 subtype"
 
 
-def sync_outline_figure_index(package_dir: Path, project_dir: Path) -> bool:
+def sync_outline_figure_index(package_dir: Path, project_dir: Path) -> tuple[bool, bool]:
     """N6：渲染完成后把 outline.figureIndex/ figurePlan.status 同步为 done。
 
     merge 阶段可能早于 render（F5-2 常见顺序：写→merge→render），当时资源还没生成，
     figureIndex 会一直是 planned；doctor 按 status=="done" 统计就永远 0。这里在 render
     结束后按实际资源/正文重新同步一次。锁定后（T9）不写，避免破坏冻结清单。
+
+    返回 ``(synced, changed)``：``synced`` = 本次同步已执行（大纲可读且未锁定），
+    与 outline 内容是否变化无关；``changed`` = 本次确实改写了 outline.json。
+    重渲染全部 skipped 时 synced 仍为 True、changed 为 False，不能据此判同步失败。
     """
     if (package_dir / "chapters" / ".locked").exists():
-        return False
+        return False, False
     outline_path = outline_validate.outline_path(package_dir)
     if not outline_path.is_file():
-        return False
+        return False, False
     try:
         import bg_chapter_merge
     except Exception:  # noqa: BLE001 - 同步失败不应让渲染失败
-        return False
+        return False, False
     changed = False
     with jsonio.FileLock(outline_path, timeout=jsonio.LOCK_TIMEOUT_SEC):
         latest = jsonio.read_json(outline_path)
@@ -981,7 +985,7 @@ def sync_outline_figure_index(package_dir: Path, project_dir: Path) -> bool:
         if before != after:
             jsonio.write_json_atomic(outline_path, latest, lock=False)
             changed = True
-    return changed
+    return True, changed
 
 
 def render_resources(
@@ -1459,10 +1463,12 @@ def render_resources(
             }
         )
     figure_index_synced = False
+    figure_index_changed = False
     try:
-        figure_index_synced = sync_outline_figure_index(package_dir, project_dir_path)
+        figure_index_synced, figure_index_changed = sync_outline_figure_index(package_dir, project_dir_path)
     except Exception:  # noqa: BLE001 - 同步失败不应让渲染失败
         figure_index_synced = False
+        figure_index_changed = False
     return {
         "ok": True,
         "command": "render_resources",
@@ -1473,6 +1479,7 @@ def render_resources(
         "renderFallback": render_fallback,
         "fallbackCount": len(fallback_items),
         "figureIndexSynced": figure_index_synced,
+        "figureIndexChanged": figure_index_changed,
         "markerChecks": marker_checks,
         "tempResidue": temp_residues,
         "rendered": rendered,

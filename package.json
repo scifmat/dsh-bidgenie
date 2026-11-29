@@ -1,6 +1,6 @@
 {
   "name": "dsh-bidgenie",
-  "version": "0.1.0-alpha.6",
+  "version": "0.1.0-alpha.7",
   "type": "module",
   "scripts": {
     "prepack": "node tools/clean-npm-artifacts.js"

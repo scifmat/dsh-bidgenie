@@ -13,6 +13,7 @@
   - `aspectTall`（高/宽）>3.0 或 `aspectWide`（宽/高）>4.0 记 minor，提示改布局/合并；
   - `diagramType`：应与大纲 `subtype` 一致。
 - 自动布局：`flowchart LR/RL` 且图过宽时，渲染器会在临时副本里改 `TB` 再渲染；记录 `layout.autoLayout`。仍不达标则必须拆图。
+- `bg_render.py` 输出 `figureIndexSynced`（本次同步已执行，大纲可读且未锁定）与 `figureIndexChanged`（`outline.figureIndex` 确有改写）；重渲染全部 skipped 时前者仍为 true、后者为 false，不能据此判同步失败。
 - C 层审图仍要检查：图文契合、图型选对、文字可辨、无遮挡/空泛。
 
 ## terminal

@@ -23,7 +23,7 @@
 - `bg_review_script.py` 的 `--no-carry-forward`：不读上一轮台账（纯本轮重生成，仅修复/重跑特殊场景使用）。
 - `close --status`：fixing / fixed / verified / wontfix；`--review` 由复审方写 verified；`--user-confirmed` 用于 wontfix。
 - **B 层无新问题**：不要只 `merge` 一个 `issues: []`。`merge` 会把 layer 标 done，但不会凭空写 `outline.reviewState.coverage`；此时 `merge` 返回 `coverageHint`/`warnings`，`verify` 也会带 `coverageHint`。正确做法是再跑 `coverage --round <k> --default pass`（必要时 `--chapter <id>` 限定、`--force` 重置）。
-- `status` 的 `summary.blocker/major/minor` 是**全量历史计数**（含 verified），看“未关闭”用 `openBySeverity` / `summary.openCount`；`summaryScope` 固定为 `all`。
+- `status` 的 `summary.blocker/major/minor` 是**全量累计计数**（含 verified），看“未关闭”用 `openBySeverity` / `summary.openCount`；`summaryScope` 固定为 `all`。
 - `--brief` 可加在任意子命令后：把 `pageCoverage`、guard checks、插件文件哈希等大数组折叠为计数；明细仍在落盘 JSON 中。
 
 ## ISSUE_TYPES 完整枚举
@@ -42,7 +42,7 @@
 正例：`{"layer":"coverage","type":"coverage_gap","severity":"major","chapterId":"1-1","evidence":"评分项……未响应","suggestion":"补写……"}`。
 反例：`type:"coverage"`、`type:"missing"`、`type:"content_weak"` 都不在字典内。
 
-## 轮次台账与 carry-forward（P1-3）
+## 轮次台账与 carry-forward
 
 - `reviews/issues.json` 是**单一台账**：带入条目保留原 `issueId`，不因新一轮重写而丢失。
 - `reviews/rounds/round-<k>.issues.json` 是每轮快照；`reviews/rounds/round-<k>.optimization.json` 是本轮优化记录（close fixed/verified/wontfix 自动维护）。
@@ -76,7 +76,7 @@ issue：`issueId(RV-<round>-<seq4>)/layer(script|coverage|graphic)/type/severity
 - B/C 层审前读 `handling`，只审四项：要求摘录准确、处理方式合理、请用户补充明确、没有编造；不因字数少/无证明材料/无图判问题。
 - `wordCountDiagnostics.specialSkipped` 列出跳过的特殊章节；全包字数仍按 `expectedWordCount ±10%` 判。
 
-## 字数口径（P2-10）
+## 字数口径
 
 - 唯一实现 `_lib/text.py` 的 `count_body_words`（CJK 字符 + ASCII 词，剥离 HTML 注释与 Markdown 标题行）；审查/合并/导出/概览同口径。
 - 章节字数目标 **90%–120%** 为 pass；summary 的 200–400 是**字符长度**（len，含标点），不是字数。

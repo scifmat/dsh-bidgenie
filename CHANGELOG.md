@@ -2,6 +2,28 @@
 
 本文件记录 `dsh-bidgenie` 每个对外发布版本的变更。版本号规则见开发工作区 `docs/BidGenie-版本号与发布计划-20261128.md`；历史以 git tag + 本文件为准。
 
+## [0.1.0-alpha.7] - 2026-11-29
+
+技能文本整体梳理（13 个技能 1104 → 1046 行）+ 真机验收问题的脚本与文案修正。
+
+### Changed
+
+- 13 个技能按阶段逐轮精修：入口与路由、项目与投标人、转换与提取、准备与大纲、写作与风格、审查与优化、专项三技能。删掉解释性/决策性文字与重复说明，补齐判定表与方法论（意图→阶段、环境自检分级、F4 推导公式、评审因素映射、问题分级与证据、材料判定矩阵、图表选型判定树、导出样式映射），把易漂移的数字交给脚本作为唯一口径。
+- 技能拆分与新增参考：`bg-extract` 由 268 行拆为 108 行 + `references/format.md`、`uncertainty.md`、`cli.md`；`bg-special-chapters`、`bg-figures`、`bg-export-style` 同步压缩；新增 `bidgenie/references/terms.md`（术语、阶段枚举、占位符）。
+
+### Fixed
+
+- 只写部分包时，F3 提取校验与 T2 的「全包」口径不再与 `packagesToWrite` 混淆：技能写明包类 06–09 按 `packageCount` 每包生成，校验与 T2 不看该字段；单包复核用 `--scope packages --package package-1`。
+- C 层审查无新问题时 `verify` 误报「三层未全部执行」：技能写明该层也必须 `merge --layer graphic`（`issues: []`）。
+- `bg_prepare` 的 assumptions 与实际配额冲突：auto 的「terminal 默认 0」依据只在降级真正生效（且非用户指定）时写入，用户指定值优先。
+- 逐包 prepare 会把 `currentPackage` 停在最后一包：技能写明 T3 预检/迁移一律以显式 `--package "<writingPackages[0]>"` 为准。
+- `writingPackages` 没有下一包时 T13 不出现：技能补明，只选当前包时停在 `completed`。
+- auto 模式下用户单次要求逐步确认：按 guided 收集并写 `valueSource=user`，不改工作区 `interactionMode`。
+- `bg_render` 新增 `figureIndexChanged`，`figureIndexSynced` 改为「本次同步已执行」（全 skipped 重渲染不再为 false 造成误判）。
+- `bg_convert` 新增 `reviewHints`（docx 合并单元格 >50 处、未提取形状、嵌入对象），`quality` 不因此改判，避免把「文本保真 good」误读为表格结构无损。
+- `review-report.md` 在 B/C 层都完成后不再残留「需由语义审查子智能体执行」占位句（替换顺序修正）。
+- 大纲 `--init-draft` 骨架图表为占位建议：参数响应/承诺类分项删流程图只留对照表；mermaid 交付前按 `bg-figures` 自查参与者/节点/标签宽度。
+
 ## [0.1.0-alpha.6] - 2026-11-29
 
 修复 VM 终验反馈的转换与清单问题。

@@ -3,71 +3,78 @@ name: bg-export-style
 description: BidGenie 导出样式配置辅助。指导用户在 dsh/styles/{tech,keyinfo,overview}/ 下自建或修改导出样式 JSON；用户说「自定义导出样式/改导出字体/改页边距/改表格样式/新建样式」时加载。只给方法与规格，不写业务状态。
 ---
 
-# bg-export-style（导出样式配置辅助）
+# bg-export-style（导出样式配置）
 
-## 用途
+- 用于：用户要新建或修改导出样式（字体、字号、行距、页边距、标题编号、表格、题注），或排查「样式没生效」。
+- 不做：不写项目状态、不改正文、不调用导出脚本、不修改插件自带官方样式。
+- 产出：`<workspace>/dsh/styles/<类型>/<文件名>.json`（`id` 才是样式标识，文件名任意）。
 
-- 指导用户或 Agent 在 `<workspace>/dsh/styles/{tech,keyinfo,overview}/` 下创建/修改导出样式 JSON。
-- 只提供样式规格与操作步骤；不写项目状态、不改正文、不调用导出脚本。
-- 完整字段规格见 `references/style-spec.md`；最小示例见 `references/example-custom-style.json`。
-
-## 快速步骤
-
-1. **选类型**：技术方案用 `tech`（目录 `dsh/styles/tech/`）、关键信息用 `keyInfo`（目录 `dsh/styles/keyinfo/`）、工作概览用 `overview`（目录 `dsh/styles/overview/`）。
-2. **从官方复制**：读 `templates/styles/<对应目录>/official-*.json`，复制到 `dsh/styles/<对应目录>/<自定义文件名>.json`；不要改插件自带的官方文件。
-3. **改标识**：改 `id`（全小写字母/数字/连字符，不与官方 id 冲突）、`name`、`label`；`docType` 必须与目录一致（`tech`/`keyInfo`/`overview`）；`schemaVersion` 保持 `"1.0"`；`basedOn` 可保留官方 id 作说明。
-4. **改参数**：按 `references/style-spec.md` 调 `params`（字体/字号/行距/页边距/标题编号/表格/题注等）。颜色字段一律 `"auto"`，字体只用 Windows 自带字体。
-5. **验证**：`bg_style_merge.py --validate --profile <id>`（M8 脚本；未就绪时先用下面的接口初检）。
-6. **刷新与选用**：保存后在面板设置页点刷新（或调 `GET /bidgenie/styles?kind=<类型>`）查看 custom 列表与 warnings；在设置页把该样式选为对应文档类型的默认样式（保存为 `styleProfiles.<类型>=<id>`）。
-
-## 三类 docType
+## 1. 三类 docType
 
 | docType | 目录 | 用途 |
 |---|---|---|
 | `tech` | `dsh/styles/tech/` | 技术方案正文导出 |
-| `keyInfo` | `dsh/styles/keyinfo/` | 关键信息文档导出（无封面/目录/页眉页脚） |
+| `keyInfo` | `dsh/styles/keyinfo/` | 关键信息文档（无封面/目录/页眉页脚） |
 | `overview` | `dsh/styles/overview/` | 工作概览导出 |
 
-## 硬规则
+## 2. 操作步骤
 
-1. **颜色必须 `"auto"`**：`params.title.color`、`params.table.color`、`params.captions.color` 以及 `textColor`/`headingColor`/`captionColor`/`tableColor` 全部写 `"auto"`，不写 `#RRGGBB` 或颜色名；表头底纹 `headerShading` 可写六位十六进制（如 `D9D9D9`）。
-2. **字体白名单（Windows 自带）**：中文 `宋体`/`黑体`/`仿宋`/`楷体`/`微软雅黑`；西文 `Times New Roman`/`Arial`/`Calibri`。不写第三方字体。
-3. **数值单位固定**：字号 `pt`（数字）、行距倍数（如 `1.5`）、页边距 `mm`（数字）、首行缩进字符数（整数）。
-4. **标题编号**：`headingNumbering` 布尔；`headingNumberingScheme` 只支持 `%1`–`%6` 占位（如 `{"h1":"第%1章","h2":"%1.%2"}`）。
-5. **不配置封面/目录/水印**：M8 导出不生成封面与目录；样式文件不要写这些内容。
-6. **文件位置正确**：`dsh/styles/<类型>/xxx.json`；放在 `dsh/styles/` 根目录会被当作旧版扁平样式并给迁移 warning。
-7. **JSON 合法**：无注释、无尾逗号、UTF-8；`schemaVersion`/`id`/`name`/`docType` 必填。
+1. 选类型（上表），读 `{{TEMPLATES}}/styles/<目录>/official-*.json` 复制到 `dsh/styles/<目录>/<自定义名>.json`。
+2. 改标识：`id`（全小写字母/数字/连字符，不与 `official-tech` / `official-keyinfo` / `official-overview` 冲突）、`name`、`label`；`docType` 与目录一致；`schemaVersion` 固定 `"1.0"`；`basedOn` 可保留官方 id（仅说明，不继承）。
+3. 改参数：按 §3 映射表改 `params`。
+4. 校验：`GET /bidgenie/styles?kind=<类型>&workspace=<工作区>` 看 `custom` 与 `warnings`；脚本就绪后跑 `bg_style_merge.py --validate --profile "<id>"`。
+5. 选用：`PUT /bidgenie/settings` 提交 `{"settings":{"styleProfiles":{"<类型>":"<id>"}}}`，或面板设置页选择并保存；面板看不到新文件时点刷新。
 
-## 导出自检口径（字数 / 表格）
+## 3. 参数映射表（用户想改什么 → 改哪个字段）
 
-样式不改变口径；导出后 `bg_export_verify.py` 按下面规则对账，遇到不符先查内容/登记再调样式：
+| 想改 | 字段 | 取值 |
+|---|---|---|
+| 正文字体/西文字体 | `params.fontFamily` / `params.fontLatin` | 白名单（见 §4） |
+| 正文字号/行距/缩进/对齐 | `params.fontSizePt` / `lineSpacing` / `firstLineIndentChars` / `bodyAlignment` | 9–16 pt / 1.0–2.0 / 0–4 字符 / `left`·`center`·`right`·`justify` |
+| 标题字体/各级字号 | `params.headingFontFamily` / `headingSizesPt.h1–h6` | 白名单 / h1 14–26，其余 12–22，逐级不增大 |
+| 页边距 | `params.pageMarginMm{top,bottom,left,right}` | 10–40（mm） |
+| 标题编号 | `params.headingNumbering` / `headingNumberingScheme` | 布尔 / `%1`–`%6` 占位（h1 可「第%1章」） |
+| 文档大标题 | `params.title` | `fontFamily` / `fontSizePt` 12–30 / `bold` / `align` / `spaceAfterPt` / `color:"auto"` |
+| 表格 | `params.table.*` | `fontSizePt` 8–14 / `headerShading` 六位十六进制 / `cellAlign`·`cellVerticalAlign` / `autoFit` / `style` / `minColumnWidthCm` 0.5–5 / `maxColumnWeight` 10–80 |
+| 题注 | `params.captions.*` | `tablePrefix` / `figurePrefix`（tech、overview 用 `▼表`/`▲图`；keyInfo 用 `表`/`图`）/ `fontSizePt` 8–14 / `align` / `spaceBeforePt`·`spaceAfterPt` |
+| 颜色 | `textColor` / `headingColor` / `captionColor` / `tableColor`、`title.color`、`table.color`、`captions.color` | 全部 `"auto"`（唯一例外 `headerShading`） |
 
-- **字数**：`wordCount` 用审查口径（汉字逐个 + ASCII 连续词，去标题行/HTML 注释，按章节 md 复算），与 `bg_review_script` 一致；docx 原始文本字数（含标题/题注/表格单元格）另记 `docxTextWords` 仅作导出完整性参考。**summary 的 200–400 是字符长度 `len(str)`，不是字数**。
-- **表格**：`tableRegistration.expected = figurePlan.table 计划表数 + 去重后的 outline.supplementTables 补充表数`；`supplementTables` 里若残留“计划表重复登记”会按计划表去重并给 warning，不误报失败。
-- **table 不写 `BG:FIGURE`**：导出会跳过误加的标记（`tableMarkers` warning），计划表按 `▼表` 题注识别；只有 mermaid/terminal 需要 `BG:FIGURE`。
+完整字段与骨架：`references/style-spec.md`；最小示例：`references/example-custom-style.json`。
 
-## 验证与刷新
+## 4. 硬规则
 
-- 样式 JSON 是否可用：`GET /bidgenie/styles?kind=<类型>&workspace=<工作区>` 看 `custom` 列表与 `warnings`（非法 JSON、缺字段、docType 与目录不一致都会进 warnings，接口本身不报错）。
-- 正式校验（脚本就绪后）：`"<pythonExe>" -X utf8 "{{SCRIPTS}}/bg_style_merge.py" --validate --profile "<id>" --json`。
-- 选中样式：`PUT /bidgenie/settings` 提交 `{"settings":{"styleProfiles":{"<类型>":"<id>"}}}`；或面板设置页选择并保存。
-- 刷新：面板设置页刷新按钮；无面板时重新 `GET /bidgenie/styles` 即可看到新文件。
+1. 颜色一律 `"auto"`，不写 `#RRGGBB` 或颜色名；表头底纹 `headerShading` 例外（六位十六进制）。
+2. 字体白名单：中文 `宋体`/`黑体`/`仿宋`/`楷体`/`微软雅黑`；西文 `Times New Roman`/`Arial`/`Calibri`；不写第三方字体。
+3. 单位固定：字号 pt、行距倍数、页边距 mm、缩进字符数（整数）。
+4. 不配置封面/目录/水印：样式文件不写这些内容。
+5. 文件放在 `dsh/styles/<类型>/`；放根目录会按旧版扁平样式给迁移 warning。
+6. JSON 合法：无注释、无尾逗号、UTF-8；`schemaVersion` / `id` / `name` / `docType` 必填。
 
-## 常见错误
+## 5. 导出自检口径
 
-| 现象 | 原因/处理 |
+样式不改口径；导出后 `bg_export_verify.py` 对账不符时先查内容与登记，再调样式。
+
+- 字数：`wordCount` 用审查口径（汉字逐个 + ASCII 连续词，去标题行/HTML 注释）；`docxTextWords` 仅作导出完整性参考；`summary` 的 200–400 是字符长度，不是字数。
+- 表格：`tableRegistration.expected = figurePlan.table 计划表数 + 去重后的 outline.supplementTables 补充表数`；计划表重复登记会被去重并给 warning，不误报失败。
+- table 不写 `BG:FIGURE`（导出跳过并给 `tableMarkers` warning，按 `▼表` 题注识别）；只有 mermaid/terminal 需要该标记。
+
+## 6. 常见错误
+
+| 现象 | 处理 |
 |---|---|
-| custom 里没有新样式 | 文件不在 `dsh/styles/<类型>/`、扩展名不是 `.json`、JSON 解析失败（看 warnings） |
-| 样式被忽略并提示「id 与官方样式冲突」 | 自定义 id 与官方 id 相同；换一个自定义 id |
-| 样式被忽略并提示「docType 与目录不一致」 | `docType` 与所在目录不匹配；改成对应值或移动文件 |
-| 旧版扁平样式 warning | 文件放在 `dsh/styles/` 根目录；移动到 `tech/`、`keyinfo/` 或 `overview/` |
-| 设置保存 400「样式不可用」 | id 不存在或类型不匹配；先确认 `GET /bidgenie/styles?kind=...` 的 custom 列表 |
-| 字体/颜色在导出后不对 | 用了非白名单字体或非 `"auto"` 颜色；按 §硬规则 修正 |
-| 面板看不到变化 | 未刷新；重开设置页或重新调用 styles 接口 |
+| custom 里没有新样式 | 检查目录、`.json` 扩展名、JSON 是否可解析（看 `warnings`） |
+| 提示「id 与官方样式冲突」 | 换自定义 `id` |
+| 提示「docType 与目录不一致」 | 改 `docType` 或移动文件 |
+| 旧版扁平样式 warning | 移到 `tech/`、`keyinfo/`、`overview/` |
+| 保存 400「样式不可用」 | 先确认 `GET /bidgenie/styles?kind=...` 的 custom 列表与类型 |
+| 导出后字体/颜色不对 | 用了非白名单字体或非 `"auto"` 颜色，按 §4 修 |
+| 面板看不到变化 | 未刷新；重开设置页或重新调接口 |
 
-## 资源
+## 7. 参考
 
-- 字段规格：`references/style-spec.md`
-- 最小示例：`references/example-custom-style.json`
+路径相对 `pluginRoot/skills/`：
+
+- 字段规格与三类骨架：`bg-export-style/references/style-spec.md`
+- 最小示例：`bg-export-style/references/example-custom-style.json`
 - 官方样式：`{{TEMPLATES}}/styles/{tech,keyinfo,overview}/official-*.json`
-- 运行时绝对路径见文末 Host 注入块。
+- 术语：`bidgenie/references/terms.md`

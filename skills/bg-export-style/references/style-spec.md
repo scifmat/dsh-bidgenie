@@ -79,7 +79,7 @@
 - **字体白名单**：只用 Windows 常规自带字体（中文：宋体/黑体/仿宋/楷体/微软雅黑；西文：Times New Roman/Arial/Calibri）。
 - **单位固定**：字号 pt、行距倍数、页边距 mm、缩进字符数（整数）。
 - **编号**：`headingNumberingScheme` 只支持 `%1`–`%6` 占位；不写其他编号语法。
-- **不配置封面/目录/水印**：M8 不生成封面与目录，样式里不要写这些内容。
+- **不配置封面/目录/水印**：导出不生成封面与目录，样式里不要写这些内容。
 - **目录与 docType 一致**：`tech`→`tech/`、`keyInfo`→`keyinfo/`、`overview`→`overview/`；放在 `dsh/styles/` 根目录会按旧版扁平样式处理并给迁移 warning。
 - **未知字段忽略**：Host 只校验 `schemaVersion`/`id`/`name`/`docType`（及目录一致性）；params 的深度校验在导出/合并阶段（`bg_style_merge.py --validate`）。
 
@@ -104,4 +104,4 @@ overview（工作概览）：`docType` 改 `"overview"`、放 `dsh/styles/overvi
 ## 5. 验证
 
 - 轻量检查：`GET /bidgenie/styles?kind=<tech|keyInfo|overview>&workspace=<工作区>` 看 `custom` 与 `warnings`。
-- 正式校验（M8 脚本就绪后）：`"<pythonExe>" -X utf8 "{{SCRIPTS}}/bg_style_merge.py" --validate --profile "<id>" --json`。
+- 正式校验：`"<pythonExe>" -X utf8 "{{SCRIPTS}}/bg_style_merge.py" --validate --profile "<id>" --json`。

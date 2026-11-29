@@ -1,6 +1,6 @@
 # 大纲字段/算法/异常参考（按需读）
 
-## 产出路径（M5.1 起唯一默认）
+## 产出路径（唯一默认）
 
 `<packageDir>/chapters/_outline/outline.draft.json`（agent 写）→ 同目录 `outline.json`（脚本写）。
 
@@ -8,6 +8,14 @@
   会自动迁移到 `chapters/_outline/`（先备份、同盘移动原子、可重复执行），并在输出 `warnings` 里写明迁移与备份；
   不再报 `E_NOT_FOUND`。需要单独迁移时仍可跑 `bg_outline_apply.py --migrate-storage`。
 - `--input` 显式指向包根旧文件时不自动搬运（避免搬走用户指定文件），仍提示默认路径。
+
+## init-draft（骨架生成）
+
+- `--init-draft` 从 07 技术评分表生成骨架：一级 = 评分因素、分项 = 末级；`criterionIndex` / 分值 / 字数 / 图表配额预填；分值列 `15` 或 `15分` 均可；自动跳过「合计/小计/总分」；按 ①②③ 拆末级，受总字数 floor 约束合并。
+- 只拆「一、评审内容」的 ①②③；「二、评审标准」的 符合度/完整性/合理性/针对性/科学性 维度自动跳过。
+- `--preview` 只输出「将生成 N 个末级、M 个评审标准维度已跳过」，不落盘；`--force-draft` 覆盖已有草稿。
+- 骨架叶子带 `extensions.titleSource="skeleton"`；图表题注已按标题语义给「参数对照表/施工流程图」等后缀，仍可能偏泛。
+- 返回 `rewriteHints`：`leafTitleCount` / `figureCount` / `duplicateParentTitleIds`（脚本已补「分项响应」、仍建议改写的叶子）。优先改成「对象+动作」的具体标题（如「各路段热熔标线参数响应」），图表 `purpose` / `caption` 写「本章实际要展示什么」，不保留「集中呈现…可读性」这类骨架话。
 
 ## 字段与算法
 

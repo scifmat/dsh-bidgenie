@@ -665,11 +665,15 @@ def refresh_report_stats(package_dir: Path, document: Mapping[str, Any]) -> bool
     else:
         updated = updated.replace("C 层图表契合度：**已合并（done）**", "C 层图表契合度：**待语义审查**")
     if not pending_layers:
-        updated = updated.replace("；本报告暂为待审占位", "").replace("（本报告暂为待审占位）", "").replace("本报告暂为待审占位", "")
-        updated = updated.replace(
-            "> A 层未发现 blocker；B/C 层需由语义审查子智能体执行（本报告暂为待审占位）。",
+        # 先替换占位句再清残留标记：旧实现先删「（本报告暂为待审占位）」导致整句对不上，报告里会留下
+        # 与表头「B/C 层：done」矛盾的「需由语义审查子智能体执行」。
+        updated = re.sub(
+            r"> A 层未发现 blocker；B/C 层需由语义审查子智能体执行(（[^）]*）)?。",
             f"> A 层未发现 blocker；B 层={layer_status.get('coverage', 'skipped')}，C 层={layer_status.get('graphic', 'skipped')}（已合并）。",
+            updated,
+            count=1,
         )
+        updated = updated.replace("；本报告暂为待审占位", "").replace("（本报告暂为待审占位）", "").replace("本报告暂为待审占位", "")
     report_path.write_text(updated, encoding="utf-8", newline="\n")
     return True
 

@@ -1584,7 +1584,13 @@ def build_package_meta(
         )
     auto_basis_map = auto_fill.get("autoBasis") if isinstance(auto_fill, Mapping) else None
     terminal_basis = str((auto_basis_map or {}).get("terminal") or "") if isinstance(auto_basis_map, Mapping) else ""
-    if terminal_basis.startswith("项目类型="):
+    # 仅当 auto 的「默认 0」真正生效（terminal 实际为 0 且非用户指定）才回写依据，
+    # 避免同一份 meta 里出现「quota=5」与「terminal 默认 0」并存的口径冲突
+    if (
+        terminal_basis.startswith("项目类型=")
+        and str(value_source.get("terminal") or "") != "user"
+        and quota.get("terminal") == 0
+    ):
         assumptions.append(f"figureQuota.terminal：{terminal_basis}")
     for key in FIGURE_KEYS:
         value = quota.get(key)

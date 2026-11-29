@@ -29,7 +29,7 @@
 - 图/终端只写 `<!-- BG:FIGURE:<anchorId> -->` + 下一行 `▲图<caption>`；**table 不写 `BG:FIGURE` 标记**（按 `▼表<表名>` 题注定位）。
 - **特殊章节**（节点带 `handling`）：正文按 `bg-special-chapters` 模板写“要求 + 处理方式 + 请用户补充”，`figures=[]`、`tables=[]`，不产 `.mmd/.txt`；审查免字数检查，不为凑字灌水。
 
-## 批次任务书生成（P1-5）
+## 批次任务书生成
 
 ```text
 # 生成第 1 批（写 chapters/_batches/batch-1.json/.md + _batch-state.json）
