@@ -51,6 +51,7 @@ description: BidGenie 招标文件关键信息提取（F3，人读模板版 v4�
   `pdf_tables_flattened:<n>`（假表格已还原为段落）、`pdf_furniture_removed:<n>`（页眉页脚已去）、
   `pdf_images_extracted:<n>`（内嵌图已落盘）。内嵌图在 `sources/assets/pdf-<源文件名>/`，
   转换稿里以 `![第 N 页图 k](../assets/…)` 引用；涉及图纸/截图/证书的内容用 `read_image` 看图，不要只看文字。
+  **分类复制后改层级**：复制成 `sources/NN-*.md` 后，把 `](../assets/` 改成 `](assets/`（图片相对 `sources/` 才解析得到）；`read_image` 直接用绝对路径 `<projectDir>/sources/assets/pdf-<源文件名>/pNNN-kk.<ext>`。
 - 模板就绪：`{{TEMPLATES}}/extraction/_template-manifest.json`（v2，`templateVersion 2.x`）+ 9 个模板正文；缺失 → 停止并如实告知「提取模板尚未随包提供」，不伪造。
 - 模板读法：每个模板读「提取指引」「提取清单」「**输出示例**」三部分；**输出格式只以「输出示例」为准**，清单只用于字段覆盖自检。
 - 05 实质性应标资料按包拆分，单包建议 1500–4000 字；多包人员/车辆/承诺必须逐包分行导致超长时，按包分节保留可读性，并在 F3 汇报说明（不为了字数压缩而丢信息）。

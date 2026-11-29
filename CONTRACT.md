@@ -202,7 +202,7 @@ python bg_convert.py --workspace <ws> --project <projectDir> --file <pdf 绝对�
   - 正文按页重排并插入 `<!-- page: N -->` 页标（替代 pymupdf4llm 的 `-----` 分隔符）；
   - 剔除跨页重复页眉页脚与纯页码行，记 `pdf_furniture_removed:<n>`；
   - `|Col1|Col2|…` 占位表：正文对得上整表重建（`pdf_tables_rebuilt`）、只修表头（`pdf_tables_header_fixed`）、无表可换还原为段落（`pdf_tables_flattened`）；重建表带 `<!-- table pN -->` 溯源标；
-  - 内嵌图落 `sources/assets/pdf-<stem>/pNNN-kk.<ext>`（<4KB 跳过、跨页高频 logo/水印跳过），md 以 `![第 N 页图 k](../assets/pdf-<stem>/…)` 引用，记 `pdf_images_extracted:<n>`；manifest `images` 记数量。
+  - 内嵌图落 `sources/assets/pdf-<stem>/pNNN-kk.<ext>`（<4KB 跳过、跨页高频 logo/水印跳过），md 以 `![第 N 页图 k](../assets/pdf-<stem>/…)` 引用（该路径以 `sources/converted/` 为基准），记 `pdf_images_extracted:<n>`；manifest `images` 记数量。Agent 分类复制成 `sources/NN-*.md` 后需把 `](../assets/` 改成 `](assets/`。
 - manifest 新增转换统计字段：`images`、`tablesRebuilt`、`tablesHeaderFixed`、`tablesFlattened`、`furnitureRemoved`、`symbolsMapped`、`symbolsUnmapped`（非该类型文件为 0）。
 - 输出：`<project>/sources/converted/<原文件名>.md`；原件默认复制到 `<project>/sources/raw/<原文件名>`（`--no-copy-raw` 关闭）；`<project>/sources/conversion-manifest.json`：
   `{schemaVersion, generatedAt, converter, files:[{sourcePath, sourceName, sourceType, sizeBytes, convertedPath, rawCopyPath, mdChars, headings, tables, warnings, status, symbolsMapped, symbolsUnmapped}], sources:[...同 files 数据]}`, `sources[]` 为 PRD 7.6/T2 guard 兼容别名；`rawCopyPath` 为项目目录相对 POSIX 路径（如 `sources/raw/x.pdf`），复制失败时为空并在 `warnings` 记 `raw_copy_failed:<原因>`
