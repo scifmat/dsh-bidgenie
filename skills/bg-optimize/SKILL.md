@@ -53,6 +53,7 @@ description: BidGenie 技术方案优化（F6.4/F6.5）。当项目处于 optimi
 5. 图表源文件齐全；渲染只在全部修复后由主 Agent 执行一次。
 6. 统一口径项已写进 issue note 与 `optimization.json`。
 7. `bg_review_issues.py status` 显示 `openCount == 0`，`verify` 通过。
+8. 删除/改写承诺或数据的 issue：同步 `chapter-result.summary` 与 `outline.completion.summary`（含旧承诺的摘要会让下一轮复审复开），并 grep 被删关键词确认 0 命中。
 
 ## 6. T8
 

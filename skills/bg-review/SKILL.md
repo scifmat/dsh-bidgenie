@@ -39,9 +39,9 @@ description: BidGenie 技术方案审查（F6）。当项目处于 review 阶段
 
 ## 4. 三层与短路
 
-1. A 脚本：结构、完整性、标题越级、字数、图表标记与产物、题注、引用、JSON、禁用内容、手工修改；`verify` 失败返回 `remediation` 可执行命令清单。机检项与阈值见 `references/cli.md` §分层与短路。
+1. A 脚本：结构、完整性、标题越级、字数、图表标记与产物、题注、引用、JSON、禁用内容、手工修改；`verify` 失败返回 `remediation` 可执行命令清单。机检项与阈值见 `references/cli.md` §分层与短路。A 层 0 问题只代表机检通过，不等于审查通过；`pendingLayers` 为空才算三层完成。
 2. A 有仍未关闭的 blocker → 短路 B/C；带入且已 verified 的 blocker 不短路。
-3. B 覆盖度：逐章 `summary` + `criterionRefs` 判 pass/weak/missing；weak/missing 才读该章全文（引用 ≤200 字）。
+3. B 覆盖度：逐章 `summary` + `criterionRefs` 判 pass/weak/missing；weak/missing 才读该章全文（引用 ≤200 字）。B 层除覆盖度外，发现商务计费/报价/免费承诺混入技术正文、数据与提取稿不符等内容类问题时，同样按 §3 登记（`forbidden_content` / `source_mismatch` 等，`merge --layer coverage`），不因「不属于四类覆盖度问题」而丢弃。
 4. C 图文：先加载 `bg-figures`；脚本机检（png 尺寸/方差、`.mmd` 可解析、`.txt` 非空、manifest 布局）+ Agent 审图（图型是否选对、图文是否契合、终端是否真实、有无过小/遮挡/空泛）；无视觉能力时读源文件并标注未做视觉核验；无图表直接通过。A 层机检不替代 C 层审图。
 5. 配额：table/mermaid 是下限、上不封顶；terminal 是参考值（0 = 不生成，少于参考不报问题）。
 6. 特殊章节：审前读 `handling`，只审四项（要求摘录准确、处理方式合理、请用户补充明确、没有编造）；不因字数少/无材料/无图判问题；A 层 `wordCheck=skipped`。

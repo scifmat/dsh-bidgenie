@@ -711,7 +711,7 @@ def _validate_node(
         else:
             for index, requirement in enumerate(requirements):
                 if not isinstance(requirement, str) or not requirement.strip():
-                    _add(findings, "content_requirement_invalid", "blocker", f"{pointer}/contentRequirements/{index}", "写作要求不能为空字符串")
+                    _add(findings, "content_requirement_invalid", "blocker", f"{pointer}/contentRequirements/{index}", "contentRequirements 必须是字符串数组（每条一句可验收描述，不接受 {text,sourceRef} 对象或空串）")
         if require_layout:
             word_target = node.get("wordTarget")
             if is_special_chapter(node):

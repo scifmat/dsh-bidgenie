@@ -27,8 +27,8 @@ description: BidGenie 招标文件关键信息提取（F3，人读模板版 v4�
 - 分类后改图片层级：`](../assets/` → `](assets/`；看图用绝对路径 `<projectDir>/sources/assets/pdf-<源文件名>/pNNN-kk.<ext>`；涉及图纸/截图/证书的内容用 `read_image` 看图，不要只看文字。
 - 页标与版式：正文按页带 `<!-- page: N -->`；warnings 的 `pdf_tables_rebuilt` / `pdf_tables_header_fixed` / `pdf_tables_header_blanked` / `pdf_tables_flattened` / `pdf_furniture_removed` / `pdf_images_extracted` 是已知信息，不改提取规则；`reviewHints`（docx 合并单元格展平/未提取形状、嵌入对象）非空 → 汇报里列「需人工复核」项，quality 不因此改判。
 - 回退页：条目带 `fallbackPageCount` / `fallbackPages` / `keyDataFromFallbackOnly` / `fallbackNote`，或 warnings 含 `key_data_from_fallback_only:<n>` / `pdf_pages_fallback:<n>`，或 `tableRecheck.mode=sampled` + `pdf_table_recheck_large_pdf:` → 按 `references/uncertainty.md` §2。
-- 模板：`{{TEMPLATES}}/extraction/_template-manifest.json`（`templateVersion 2.x`）+ 9 个模板；缺失即停并告知「提取模板尚未随包提供」，不伪造。
-- 05 实质性应标资料按包拆分，单包 1500–4000 字；多包必须分行导致超长时按包分节，不为字数丢信息。
+- 模板：`{{TEMPLATES}}/extraction/_template-manifest.json`（`templateVersion` 以 manifest 实际值为准，当前 3.x）+ 9 个模板；缺失即停并告知「提取模板尚未随包提供」，不伪造。
+- 05 实质性应标资料是公共文件（`extraction/common/`，不按包拆文件）：多包时条目注明适用包（「两包相同」或「第1包 / 第2包」），单包 1500–4000 字；包类差异放 06–09，不为字数丢信息。
 
 ## 3. 模板与输出路径
 

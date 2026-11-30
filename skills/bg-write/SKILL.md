@@ -21,7 +21,7 @@ description: BidGenie 技术方案正文撰写（F5-2）。当项目处于 draft
 
 1. 建图：节点 = leaf，边 = `dependsOn`；拓扑分层；层内按 priority → scoreWeight → seq 排序。
 2. 每批 4–6 个末级章节（约 6000–9000 字），批内不跨硬依赖；一个批次交给一个子智能体，不每章一个。
-3. 优先用生成器：`bg_write_brief.py --batch <k>` 输出 `chapters/_batches/batch-<k>.md/.json`（含本批章节、`criterionRefs`、`contentRequirements`、`figurePlan`、`projectFacts`、`dependencySummaries`、`maxBodyHeadingLevel`），把 md 直接交子智能体；`--all` 一次生成全部批次（默认 `--brief` 只回摘要与路径，`--full` 回完整 chapters），`--no-write` 只预览。批次按大纲 `seq` 连续切分，生成器维护 `_batch-state.json` 台账（含实际 batchSize）。
+3. 优先用生成器：`bg_write_brief.py --batch <k>` 输出 `chapters/_batches/batch-<k>.md/.json`（含本批章节、`criterionRefs`、`contentRequirements`、`figurePlan`、`projectFacts`、`dependencySummaries`、`maxBodyHeadingLevel`），把 md 直接交子智能体；`--all` 一次生成全部批次（默认 `--brief` 只回摘要与路径，`--full` 回完整 chapters），`--no-write` 只预览。批次按大纲 `seq` 连续切分并按 `--batch-size`（默认 ≤6）均分（15 末级 → 5/5/5，不产生尾批 1 章），生成器维护 `_batch-state.json` 台账（含实际 batchSize）。
 4. 批间并发受 `maxParallelWriters` 与 DSH 并发上限限制；每批结束调 `bg_chapter_merge.py` 合并后再下一批。
 5. 中断恢复：先 `bg_state.py doctor` 看 `staleResults` 与待做章节，读 `_batches/_batch-state.json` 与 pending；优先 `send_message` 唤醒原批次子代理（保留已读原文，省重读），原会话不可用再重派；`writing` 超 30 分钟无更新视为失败，重置 pending。
 6. 批次复用（可选）：同一包第 1 批完成后可 `send_message` 唤醒同一写作子智能体承接第 2/3 批（保留提取稿、前批章节与文风口径）；连续复用建议 2–3 批，换包/换阶段或上下文过长时新派。不当作跨天/跨会话持久记忆。
@@ -60,7 +60,7 @@ description: BidGenie 技术方案正文撰写（F5-2）。当项目处于 draft
 
 ## 7. 硬约束
 
-1. 只写技术正文；商务/资格/报价不进正文。
+1. 只写技术正文；商务/资格/报价/计费规则/折扣/免费或限时承诺不进正文（质保、响应时限按提取稿要求写，不自行加计费条件）。
 2. 不手写 `outline.json` / completion；章节结果只经合并脚本落盘。
 3. 不编造事实；不承诺 `package-meta` 之外的人/设备/日期/品牌。
 4. 不自引用、不写敏感信息。

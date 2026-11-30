@@ -36,11 +36,11 @@ description: BidGenie 撰写前准备（F4）。当项目处于 package_prepare 
 
 1. 读 `interactionMode`：已是 guided/auto → 一句确认后继续，不问「自动还是逐步」；缺失才问一次。
 2. 单包：`writingPackages=["package-1"]`，不提问。
-3. 多包：只问「本项目分 {N} 包，您需要撰写哪些包的技术方案？」；选项每包一项（第1包/第2包…，可多选）；不支持多选就让用户输入「2、4」；禁止组合选项与二次询问。结论回填 `writingPackages`。
+3. 多包：只问「本项目分 {N} 包，您需要撰写哪些包的技术方案？」；选项每包一项（第1包/第2包…，可多选）；不支持多选就让用户输入「2、4」；禁止组合选项与二次询问。结论必须用 `bg_project.py select-packages --packages <…>` 落库（写 `writingPackages` / `packageSelection`）；即使答案已由任务书或前文给出也要落库，只改 `packagesToWrite` 不算选包。T3/T13 以 `writingPackages` 为准。
 
 ## 4. guided 逐包提问
 
-- 按包展示该包人员/设备/工期要求，请用户回答或明确「用默认」；答案/默认写入该包 `personnelPlan` / `equipmentPlan` / `schedulePlan`（含 `servicePeriod` / `constructionPlan`）+ `valueSource`。
+- 按包展示该包人员/设备/工期要求，请用户回答或明确「用默认」；答案/默认写入该包 `personnelPlan` / `equipmentPlan` / `schedulePlan`（含 `servicePeriod` / `constructionPlan`）+ `valueSource`。字数与图表配额属于 7 项：以推导值展示并请用户确认，用户不答则用推导值（不改 `valueSource` 的用户来源）。
 - 人员/设备用单文本输入框，原样记录：不脱敏、不裁剪、不结构化、不编造。
 - 每包 7 项收齐后展示该包摘要（字数/人员/设备/工期/三类图/未用默认项/留空项），确认后再执行该包 prepare；不合并多包摘要。
 - 任一包人员/设备/工期缺失且无默认记录 → 不得 T3，停 `package_prepare` 补齐。

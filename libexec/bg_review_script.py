@@ -1272,6 +1272,11 @@ def handle(args: argparse.Namespace) -> dict[str, Any]:
         "totalWordChecked": bool(result.get("totalWordChecked")),
         "issueIds": [issue["issueId"] for issue in issues],
         "issues": issues,
+        "nextHint": (
+            "A 层有 blocker：按 F6.2 先修结构/字数/图表，B/C 层暂不执行"
+            if blocker_count
+            else "A 层通过不代表审查通过：继续执行 B/C 语义层（含 forbidden_content 等内容类问题），pendingLayers 为空才算三层完成"
+        ),
         "paths": paths_out,
         "stats": {
             "leafCount": len(result["leaves"]),

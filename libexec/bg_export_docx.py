@@ -1251,23 +1251,39 @@ def _default_export_target(package_dir: Path, project_name: str, mode: str) -> P
     return target
 
 
+_SOURCE_ANNOTATION_RE = re.compile(r"[（(]\s*来源[:：][^（）()]*[）)]")
+
+
+def _clean_package_name(raw: str, project_name: str, package_no: str) -> str:
+    """清洗包名：去来源括注、去重复的项目名/包号，只留真正的标段差异名。
+
+    提取稿 06 的「标段名称」允许值后括注来源（格式规范），导出标题不能把这些
+    括注、项目名重复和「1包」原样带进封面。
+    """
+    text = _SOURCE_ANNOTATION_RE.sub("", str(raw or "")).strip()
+    if not text:
+        return ""
+    if project_name and project_name in text:
+        text = text.replace(project_name, "")
+    text = re.sub(rf"package[-_ ]?\d+", "", text, flags=re.IGNORECASE)
+    text = re.sub(rf"^第?\s*{re.escape(package_no)}\s*包", "", text.strip(" ：:，,、（）()"))
+    return text.strip(" ：:，,、（）()")
+
+
 def _tech_package_title(project: Mapping[str, Any], package_meta: Mapping[str, Any], package_id: str, package_count: int, project_dir: Path) -> str:
     project_name = str(project.get("projectName") or "未命名项目").strip() or "未命名项目"
     if package_count <= 1:
         return f"{project_name}技术方案"
     package_no = package_id.split("-")[-1]
-    package_name = str(package_meta.get("packageName") or "").strip()
-    if package_name and project_name in package_name:
-        # package-meta 的 packageName 含项目名（旧自动值），改用 extraction 06 的标段名称
-        package_name = ""
+    package_name = _clean_package_name(str(package_meta.get("packageName") or ""), project_name, package_no)
     if not package_name:
         extraction_06 = project_dir / "extraction" / "packages" / package_id / "06-Procurement-Content.md"
         if extraction_06.is_file():
             text = extraction_06.read_text(encoding="utf-8-sig")
             match = re.search(r"(?:标段|包)名称\s*[:：]\s*(.+)", text)
             if match:
-                package_name = match.group(1).strip().splitlines()[0].strip()
-    if package_name and package_name not in project_name:
+                package_name = _clean_package_name(match.group(1).splitlines()[0], project_name, package_no)
+    if package_name:
         return f"{project_name}（第{package_no}包：{package_name}）技术方案"
     return f"{project_name}（第{package_no}包）技术方案"
 
@@ -1856,6 +1872,32 @@ def run_selftest() -> dict[str, Any]:
         if not project.get("keyInfoExport", {}).get("path"):
             raise AssertionError("project.json.keyInfoExport 未回填")
         checks.append("backfill")
+        # 多包封面标题：提取稿标段名称带来源括注/重复项目名/包号时，只保留真正的差异名
+        title_project = {"projectName": "交通精细化治理非机动车道优化项目", "packageCount": 2}
+        title_dir = tmp / "titleproj"
+        (title_dir / "extraction" / "packages" / "package-1").mkdir(parents=True, exist_ok=True)
+        (title_dir / "extraction" / "packages" / "package-1" / "06-Procurement-Content.md").write_text(
+            "# 采购内容\n\n## 标段信息\n\n"
+            "- 标段名称：交通精细化治理非机动车道优化项目1包（来源：第一章 六、其他补充事宜，第 10 页；第三章 一、采购清单）\n",
+            encoding="utf-8",
+        )
+        polluted_title = _tech_package_title(
+            title_project,
+            {"packageName": "交通精细化治理非机动车道优化项目（package-1）"},
+            "package-1",
+            2,
+            title_dir,
+        )
+        if polluted_title != "交通精细化治理非机动车道优化项目（第1包）技术方案":
+            raise AssertionError(f"多包封面标题未清洗来源括注/重复项目名：{polluted_title}")
+        distinct_title = _tech_package_title(
+            title_project, {"packageName": "东湖片区设施响应包"}, "package-1", 2, title_dir
+        )
+        if distinct_title != "交通精细化治理非机动车道优化项目（第1包：东湖片区设施响应包）技术方案":
+            raise AssertionError(f"多包封面标题未保留标段差异名：{distinct_title}")
+        if _tech_package_title(title_project, {}, "package-1", 1, title_dir) != "交通精细化治理非机动车道优化项目技术方案":
+            raise AssertionError("单包封面标题不正确")
+        checks.append("tech_package_title")
         try:
             export_keyinfo(workspace, project_dir, out_path=str(tmp / "x.pdf"))
             raise AssertionError("--out 非 docx 未报错")

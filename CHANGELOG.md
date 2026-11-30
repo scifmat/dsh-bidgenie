@@ -2,6 +2,23 @@
 
 本文件记录 `dsh-bidgenie` 每个对外发布版本的变更。版本号规则见开发工作区 `docs/BidGenie-版本号与发布计划-20261128.md`；历史以 git tag + 本文件为准。
 
+## [0.1.0-alpha.8] - 2026-11-30
+
+第二次真机验收（alpha.7，多包 PDF，package-1 全流程）问题修复。
+
+### Fixed
+
+- **多包技术方案封面标题被来源括注污染**：`_tech_package_title` 直接取 `06` 提取稿「标段名称」整行，导致封面出现「（第1包：项目名1包（来源：第 X 章…））」。现清洗来源括注、重复项目名与包号，只保留真正的标段差异名（无差异时只写第 N 包）；新增脚本自检 `tech_package_title`。
+- 大纲 `contentRequirements` 必须是**字符串数组**：技能与 `rules.md` 写明类型（`{text,sourceRef}` 只用于 `handling.requirements[]`），校验报错文案同步给出该提示（此前 dict 写法只报「空字符串」，误导致返工）。
+- `--materialize` 会按公式**重算并回写** `wordTarget`/`wordTargetBasis`（可与草稿不同）：文档写明后续以落盘 `outline.json` 为准。
+- 批次生成器「默认 batchSize=6」与实际均分（15 章 → 5/5/5）不一致：文档写明按 `--batch-size`（默认 ≤6）均分、不产生尾批 1 章。
+- 内容类问题登记口径：B 层可登记 `forbidden_content`（商务计费/报价/免费或限时承诺混入技术正文）与 `source_mismatch`，`references/cli.md` 给正反例；`bg-write` 硬约束明列不计费规则/折扣/免费承诺。
+- 优化回归清单新增：删除/改写承诺时同步 `chapter-result.summary` 与 `outline.completion.summary` 并 grep 关键词 0 命中（此前第 2 轮复审才发现摘要残留，多花一轮）。
+- `05` 明确为公共文件（不按包拆文件），多包时条目注明适用包；包类差异放 06–09。
+- `bg-prepare` guided 口径：字数/图表配额以推导值展示请用户确认，不答用推导值；F4 选包结论必须 `bg_project.py select-packages` 落库（任务书已给也要），只改 `packagesToWrite` 不算选包。
+- `bidgenie` 补明 T13 切包后当前包 `draftLocked=false`、前包锁在 `locks.previousLock` 属正常；模板版本表述改为「以 `_template-manifest.json` 实际值为准（当前 3.x）」。
+- `bg_review_script` JSON 输出新增 `nextHint`：A 层通过不代表审查通过，`pendingLayers` 为空才算三层完成。
+
 ## [0.1.0-alpha.7] - 2026-11-29
 
 技能文本整体梳理（13 个技能 1104 → 1046 行）+ 真机验收问题的脚本与文案修正。

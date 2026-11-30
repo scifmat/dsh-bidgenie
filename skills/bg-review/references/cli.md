@@ -42,6 +42,8 @@
 正例：`{"layer":"coverage","type":"coverage_gap","severity":"major","chapterId":"1-1","evidence":"评分项……未响应","suggestion":"补写……"}`。
 反例：`type:"coverage"`、`type:"missing"`、`type:"content_weak"` 都不在字典内。
 
+B/C 层不只登记覆盖度/图表问题：技术正文出现报价、计费、折扣、免费或限时承诺（提取稿无此条款）记 `forbidden_content`（major）；数值/对象与提取稿不符记 `source_mismatch`。示例：`{"layer":"coverage","type":"forbidden_content","severity":"major","chapterId":"6-1","evidence":"正文写「仅按材料成本计费，人工费不计」，提取稿 09 无此条款","suggestion":"删除计费承诺，按提取稿写质保要求"}`。
+
 ## 轮次台账与 carry-forward
 
 - `reviews/issues.json` 是**单一台账**：带入条目保留原 `issueId`，不因新一轮重写而丢失。

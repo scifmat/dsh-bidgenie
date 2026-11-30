@@ -69,6 +69,7 @@ description: BidGenie（标代精灵）投标技术方案自动化总入口。�
 辅助技能：`bg-bidder`（投标人资料）、`bg-writing-style`（去 AI 味共享规则）、`bg-export-style`（自建导出样式）、`bg-figures`（图表规划/审图）、`bg-special-chapters`（证书/检测报告/偏离表等）。
 
 - 多包：`writingPackages` 只在 F4 确认一次（选项每包一项、可多选、禁组合选项、禁二次问）；每包按 F4→F7 串行走完，前包 completed 后 T13 切下一包；`writingPackages` 里没有下一包时 T13 不出现，停在 `completed`。
+- 选包结论必须 `bg_project.py select-packages` 落库（即使任务书/前文已给答案）；T13 后当前包 `draftLocked=false`、前包锁保留在 `locks.previousLock`，属正常。
 - 合并提问：F3「回退风险确认」与 F4「选择撰写包」同源时（同一份招标文件、本轮本就要定包号），合并为一次 `ask_user_question`；结论分别用于 `bg_extract_validate --confirm-fallback --note` 与 `bg_project.py select-packages`。
 
 ## 6. 交接检查单

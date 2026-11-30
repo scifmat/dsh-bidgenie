@@ -30,7 +30,7 @@ description: BidGenie 技术方案大纲编写（F5-1）。当项目处于 outli
 | 要素 | 判定 |
 |---|---|
 | `criterionRefs` | ≥1；`criterionId` 来自 `criterionIndex`，`score` 非负 |
-| `contentRequirements` | ≥1 条，逐条可验收；数量/单位与 06/09 逐项核对 |
+| `contentRequirements` | 字符串数组，≥1 条，逐条可验收；数量/单位与 06/09 逐项核对。不接受 `{text,sourceRef}` 对象（那是 `handling.requirements[]` 的写法） |
 | `wordTarget` | 普通章节按 §5 分配；特殊章节 100–300（默认 200） |
 | `figurePlan` | 特殊章节必须 `[]`；普通章节按 §5 |
 | `handling` | 仅特殊章节：`mode/materialType/requirements/userAction`；普通章节不得有 |
