@@ -2,6 +2,19 @@
 
 本文件记录 `dsh-bidgenie` 每个对外发布版本的变更。版本号规则见开发工作区 `docs/BidGenie-版本号与发布计划-20261128.md`；历史以 git tag + 本文件为准。
 
+## [0.1.0-alpha.10] - 2026-12-01
+
+环境修复在慢速/受限网络下仍可能失败：补超时处理、源顺序与预算，修 alpha.9 暴露的问题。
+
+### Fixed
+
+- **pip 安装超时不再让脚本崩溃**：每次尝试单独捕获 `subprocess.TimeoutExpired`，记为 `pip-attempt(status=timeout)` 并继续尝试下一个源；外层补 `except Exception`，任何未预期异常都会写 `failed` 事件并转成可读的 `E_REPAIR_FAILED`（此前日志可能只剩一行 `start`）。
+- **源顺序与去重**：读取 `pip config list` / `PIP_INDEX_URL` 得到本机实际索引；候选顺序改为 环境变量 → 阿里云 → 本机 pip 配置 → 其余备用镜像，与实际索引相同的显式源自动去重（pip 无配置时默认 pypi.org，不再与显式 pypi.org 重复尝试）。
+- **单源预算按下载体积**：按 `downloadMB × 6 秒` 估算（180–600 秒封顶），不再固定 180 秒；Python 总预算 1080 秒，小于面板 20 分钟超时，避免面板先杀进程。
+- **瞬时网络失败重试**：`IncompleteRead` / SSL EOF / 连接重置等网络类失败，同一源自动重试一次。
+- pip 尝试加 `-v`：403 等「Could not fetch URL … skipping」会进入日志，`blocked` / `unreachable` 归类更准。
+- `bg_env_check` 的 `installHint` 使用真实 pylibs/requirements 路径（不再输出 `<DSH_HOME>` 占位符）；修复对话框显示离线 wheel 目录与是否已就绪。
+
 ## [0.1.0-alpha.9] - 2026-12-01
 
 环境修复（`pdf_libraries` / `word_com` 等依赖安装）改为「尊重本机 pip 配置 + 多源回退」，修复新 VM 上安装失败。

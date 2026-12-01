@@ -125,6 +125,8 @@ def plan_repair(workspace: str | Path, *, report: Mapping[str, Any] | None = Non
         "actionsFile": paths.rel_posix(_PLUGIN_ROOT, ACTIONS_FILE),
         "rootCause": current.get("rootCause"),
         "installHint": current.get("installHint") or "",
+        "offlineWheelsDir": str(deps.dsh_home() / "data" / "bidgenie" / "wheels"),
+        "offlineWheelsReady": bool(_offline_wheels_dirs()),
     }
 
 
@@ -242,29 +244,67 @@ def _classify_pip_failure(stderr: str) -> dict[str, str]:
     return {"kind": "other", "message": first or "pip 安装失败"}
 
 
-def _pip_index_candidates(actions_doc: Mapping[str, Any]) -> list[dict[str, str]]:
-    """按优先级列出 pip 索引：环境覆盖 → 本机 pip 配置 → 备用镜像。
+def _normalize_index_url(url: str) -> str:
+    return str(url or "").strip().rstrip("/").lower()
 
-    ``indexUrl`` 为空表示不传 ``--index-url``，即尊重本机 pip.ini / 环境里的索引
-    （2026-12-01 起默认如此：插件硬编码的镜像可能被限流/403，而本机配置通常可用）。
-    ``BIDGENIE_PIP_INDEX_URL`` 可用逗号/分号/空白分隔多个地址，便于内网/代理环境指定镜像。
+
+def _effective_pip_index(pip: Sequence[str] | None) -> str:
+    """本机 pip 实际使用的索引（PIP_INDEX_URL → pip 配置 → pypi.org）。"""
+    env_url = os.environ.get("PIP_INDEX_URL")
+    if env_url:
+        return str(env_url)
+    if pip:
+        try:
+            completed = subprocess.run(
+                [*pip, "config", "list"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+            )
+            match = re.search(r"global\.index-url\s*=\s*['\"]([^'\"]+)['\"]", completed.stdout or "")
+            if match:
+                return match.group(1)
+        except Exception:  # noqa: BLE001 - 读不到配置就按官方源估算
+            pass
+    return "https://pypi.org/simple"
+
+
+#: 国内网络下通常最稳的整包镜像：优先尝试；若本机 pip 配置已是它则不重复。
+_ALIYUN_INDEX = "https://mirrors.aliyun.com/pypi/simple"
+
+
+def _pip_index_candidates(actions_doc: Mapping[str, Any], *, pip: Sequence[str] | None = None) -> list[dict[str, str]]:
+    """按优先级列出 pip 索引：环境覆盖 → 阿里云 → 本机 pip 配置 → 其余备用镜像。
+
+    ``indexUrl`` 为空表示不传 ``--index-url``，即尊重本机 pip.ini / 环境里的索引。
+    2026-12-01 实测：本机 pip 配置可能指向不可用/被限流的源，而国际线路很慢；
+    因此先试阿里云，再试本机配置，最后按 env-actions 的备用清单回退。
+    与「本机配置相同」的显式源会去重，避免同一个源白烧两次预算。
     """
     candidates: list[dict[str, str]] = []
     seen: set[str] = set()
 
     def add(source: str, url: Any) -> None:
         text = str(url or "").strip()
-        if text in seen:
+        key = _normalize_index_url(text)
+        if key in seen:
             return
-        seen.add(text)
+        seen.add(key)
         candidates.append({"source": source, "indexUrl": text})
 
     override = os.environ.get("BIDGENIE_PIP_INDEX_URL") or ""
     for part in re.split(r"[,;\s]+", override):
         if part.strip():
             add("env:BIDGENIE_PIP_INDEX_URL", part)
+    effective = _effective_pip_index(pip)
+    if _normalize_index_url(effective) != _normalize_index_url(_ALIYUN_INDEX):
+        add("fallback", _ALIYUN_INDEX)
     add("pip-default", "")
     for url in actions_doc.get("fallbackIndexUrls") or []:
+        if _normalize_index_url(str(url)) == _normalize_index_url(effective):
+            continue
         add("fallback", url)
     return candidates
 
@@ -321,6 +361,8 @@ def _pip_install_once(
         command.extend(["--retries", "1", "--timeout", "30"])
         if index_url:
             command.extend(["--index-url", index_url])
+        # 403 等「Could not fetch URL ... skipping」只有 -v 才出现在 stderr；失败诊断需要它
+        command.append("-v")
     command.extend(packages)
     completed = subprocess.run(
         command,
@@ -345,21 +387,21 @@ def apply_repair(
     item_ids: Sequence[str],
     yes: bool = False,
     pip_command: Sequence[str] | None = None,
-    timeout_seconds: float = 1800,
+    timeout_seconds: float = 1080,
 ) -> dict[str, Any]:
     if not yes:
         raise errors.BgError(errors.E_USAGE, "环境修复会写入 data pylibs，必须加 --yes", hint="先 --plan 查看动作")
     ws = paths.normalize_workspace(workspace)
     actions_doc = load_actions()
     actions = _resolve_actions(actions_doc, item_ids)
-    indexes = _pip_index_candidates(actions_doc)
+    pip = list(pip_command or [sys.executable, "-m", "pip"])
+    indexes = _pip_index_candidates(actions_doc, pip=pip)
     target = repair_target()
     staging = target.with_name(target.name + ".new")
     job_id = f"{paths.timestamp14()}-{paths.rand4()}"
     log_path = _log_path(ws, job_id)
     lock_path = ws / LOCK_REL
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    pip = list(pip_command or [sys.executable, "-m", "pip"])
     _append_log(
         log_path,
         job_id,
@@ -391,8 +433,11 @@ def apply_repair(
             failure_kinds: list[str] = []
             failure_messages: list[str] = []
             deadline = time.monotonic() + float(timeout_seconds)
-            planned = max(1, len(wheels_dirs) + len(indexes) * 2)
-            per_attempt = max(60.0, min(float(timeout_seconds), float(timeout_seconds) / planned))
+            # 单源预算按下载体积给：43.5 MB 实测约 100 秒（阿里云 460KB/s），
+            # 缓慢的国际线路（~11KB/s）到点就换源，不会独占全部预算。
+            download_mb = sum(int(action.get("downloadMB") or 0) for action in actions) or 60
+            size_budget = max(180.0, min(600.0, float(download_mb) * 6.0))
+            per_attempt = max(5.0, min(size_budget, float(timeout_seconds) / max(1, len(indexes) + len(wheels_dirs))))
             succeeded = False
 
             def try_install(
@@ -401,6 +446,7 @@ def apply_repair(
                 packages_attempt: Sequence[str],
                 index_url: str | None = None,
                 wheels_dir: Path | None = None,
+                retried: bool = False,
             ) -> None:
                 nonlocal succeeded
                 remaining = deadline - time.monotonic()
@@ -409,14 +455,34 @@ def apply_repair(
                     _append_log(log_path, job_id, "pip-skip", source=source, reason="time budget exhausted")
                     return
                 _clear_dir(staging)
-                outcome = _pip_install_once(
-                    pip=pip,
-                    packages=packages_attempt,
-                    staging=staging,
-                    timeout_seconds=min(per_attempt, remaining),
-                    index_url=index_url,
-                    wheels_dir=wheels_dir,
-                )
+                budget = min(per_attempt, remaining)
+                try:
+                    outcome = _pip_install_once(
+                        pip=pip,
+                        packages=packages_attempt,
+                        staging=staging,
+                        timeout_seconds=budget,
+                        index_url=index_url,
+                        wheels_dir=wheels_dir,
+                    )
+                except subprocess.TimeoutExpired:
+                    # 旧实现未捕获：脚本以「未预期错误」中止、日志只剩 start（2026-12-01 新 VM）。
+                    diagnosis = {"kind": "timeout", "message": f"下载超时：{budget:.0f} 秒内未完成（源可能很慢）"}
+                    attempts.append({"source": source, "status": "timeout", "exitCode": None, "diagnosis": diagnosis})
+                    _append_log(
+                        log_path,
+                        job_id,
+                        "pip-attempt",
+                        source=source,
+                        indexUrl=index_url or "",
+                        wheelsDir=str(wheels_dir) if wheels_dir else "",
+                        status="timeout",
+                        timeoutSeconds=round(budget, 1),
+                        diagnosis=diagnosis,
+                    )
+                    failure_kinds.append("timeout")
+                    failure_messages.append(str(diagnosis["message"]))
+                    return
                 diagnosis = None if outcome["exitCode"] == 0 else _classify_pip_failure(outcome["stderr"])
                 attempts.append(
                     {
@@ -443,9 +509,24 @@ def apply_repair(
                     succeeded = True
                     return
                 if diagnosis:
-                    failure_kinds.append(str(diagnosis.get("kind") or "other"))
+                    kind = str(diagnosis.get("kind") or "other")
+                    failure_kinds.append(kind)
                     if diagnosis.get("message"):
                         failure_messages.append(str(diagnosis["message"]))
+                    # 连接被重置 / IncompleteRead / SSL EOF 多为瞬时问题：同一个源再试一次
+                    if (
+                        kind == "network"
+                        and not retried
+                        and wheels_dir is None
+                        and deadline - time.monotonic() > 60
+                    ):
+                        try_install(
+                            source=f"{source}#retry",
+                            packages_attempt=packages_attempt,
+                            index_url=index_url,
+                            wheels_dir=wheels_dir,
+                            retried=True,
+                        )
 
             # 1) 本地 wheel 目录（离线修复优先，不访问网络）
             for wheels_dir in wheels_dirs:
@@ -477,10 +558,10 @@ def apply_repair(
                 primary_kind = failure_kinds[0] if failure_kinds else "other"
                 first_error = next((item for item in failure_messages if item), "pip 安装失败")
                 wheels_hint_dir = deps.dsh_home() / "data" / "bidgenie" / "wheels"
-                connectivity_kinds = {"network", "blocked", "unreachable"}
+                connectivity_kinds = {"network", "blocked", "unreachable", "timeout"}
                 if primary_kind in connectivity_kinds:
                     hint = (
-                        f"本机访问 pip 源失败（网络/代理/镜像限流 403）：已依次尝试本机 pip 配置与 {len(indexes)} 个源；"
+                        f"本机访问 pip 源失败或超时（网络/代理/镜像限流 403）：已依次尝试阿里云、本机 pip 配置与 {len(indexes)} 个源；"
                         f"请确认该机器能访问外网或已配置代理，也可用 BIDGENIE_PIP_INDEX_URL 指定内网镜像（多个用逗号分隔），"
                         f"或把 wheel 放到 {wheels_hint_dir} 后重试。"
                     )
@@ -606,6 +687,22 @@ def apply_repair(
             shutil.rmtree(staging, ignore_errors=True)
         _append_log(log_path, job_id, "failed", target=str(target), backup=str(backup) if backup else "")
         raise
+    except Exception as exc:  # noqa: BLE001 - 任何未预期异常都必须落日志，避免只剩 start
+        if replaced and target.exists():
+            shutil.rmtree(target, ignore_errors=True)
+        if backup is not None and backup.exists() and not target.exists():
+            backup.rename(target)
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        error_text = f"{type(exc).__name__}: {exc}"
+        _append_log(log_path, job_id, "failed", target=str(target), backup=str(backup) if backup else "", error=error_text)
+        raise errors.BgError(
+            "E_REPAIR_FAILED",
+            f"环境修复异常中止（{type(exc).__name__}）",
+            hint=f"查看 env-repair 日志；已回滚未改动旧目录（{error_text}）",
+            detail={"jobId": job_id, "exception": type(exc).__name__},
+            exit_code=errors.EXIT_PRECONDITION,
+        ) from exc
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
@@ -667,7 +764,8 @@ def run_selftest() -> dict[str, Any]:
         checks.append(
             {
                 "id": "pip_index_fallback",
-                "ok": [item["indexUrl"] for item in candidates] == ["", "https://f1/simple", "https://f2/simple"],
+                "ok": [item["indexUrl"] for item in candidates]
+                == ["https://mirrors.aliyun.com/pypi/simple", "", "https://f1/simple", "https://f2/simple"],
                 "detail": candidates,
             }
         )
@@ -755,7 +853,7 @@ def handle(args: argparse.Namespace) -> dict[str, Any]:
         if not item_ids:
             raise errors.BgError(errors.E_USAGE, "--apply 需要 --item（可重复）", hint="先 --plan 看 auto 组")
         pip_command = [getattr(args, "pip")] if getattr(args, "pip", None) else None
-        return apply_repair(args.workspace, item_ids=item_ids, yes=bool(args.yes), pip_command=pip_command, timeout_seconds=float(getattr(args, "timeout", 1800) or 1800))
+        return apply_repair(args.workspace, item_ids=item_ids, yes=bool(args.yes), pip_command=pip_command, timeout_seconds=float(getattr(args, "timeout", 1080) or 1080))
     if args.verify:
         return verify_repair(args.workspace)
     if args.rollback:

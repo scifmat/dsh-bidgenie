@@ -2313,6 +2313,15 @@ window.__ModuleLoader__.load({
               ? '可自动修复 ' + auto.length + ' 项，需确认 ' + assisted.length + ' 项，只能手动 ' + manual.length + ' 项，需升级插件 ' + pluginDefect.length + ' 项。'
               : '正在生成修复计划…',
           ),
+          plan && plan.offlineWheelsDir
+            ? h(
+                'p',
+                { className: 'bgp-muted', style: { margin: '0 0 6px', fontSize: 12, lineHeight: 1.5 } },
+                (plan.offlineWheelsReady ? '已发现离线 wheel 目录：' : '离线安装：把依赖 wheel 放到 ') +
+                  plan.offlineWheelsDir +
+                  (plan.offlineWheelsReady ? '' : ' 后重试（本机无网络时可用，不必等下载）。'),
+              )
+            : null,
           props.error
             ? h(Banner, { tone: 'warn', title: '修复计划没有生成', text: describeError(props.error).message })
             : null,

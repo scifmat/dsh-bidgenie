@@ -1346,7 +1346,10 @@ def build_report(
                 "candidates": diagnostic.get("candidates") or [],
             }
         if root_cause.get("code") != "sandbox_permission":
-            install_hint = f"pip install --target <DSH_HOME>/data/bidgenie/pylibs -r <plugin>/libexec/requirements.txt（或设置 BIDGENIE_PYLIBS 指向完整 pylibs）"
+            install_hint = (
+                f'pip install --target "{deps.data_pylibs_dir()}" -r "{_PLUGIN_ROOT / "libexec" / "requirements.txt"}"'
+                "（或设置 BIDGENIE_PYLIBS 指向完整 pylibs）"
+            )
     payload: dict[str, Any] = {
         "ok": True,
         "command": command,
