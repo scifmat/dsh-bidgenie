@@ -133,8 +133,8 @@ description: BidGenie（标代精灵）投标技术方案自动化总入口。�
 1. `{{SCRIPTS}}/bg_env_repair.py --plan --workspace <ws> --json`。
 2. 按 `auto` / `assisted` / `manual` / `pluginDefect` 四组汇报：可修项、预计下载量（MB）与写入路径、需确认项、只能手动项、需升级插件项。
 3. 只问一次：「是否修复这 N 项？预计下载 XX MB，写入 <路径>，失败回滚。」
-4. 用户确认后 `--apply --yes --json`，再 `--verify`；只以复验结果判成功，不看安装退出码。
-5. 汇报修复前后、剩余项、日志路径；失败给日志尾部与回滚/重试建议；不提权、不装系统软件、不改项目数据。
+4. 用户确认后 `--apply --yes --json`，再 `--verify`；只以复验结果判成功，不看安装退出码。pip 源默认清华，失败自动回退备用镜像；离线可用 `BIDGENIE_WHEELS_DIR` 或 `<DSH_HOME>/data/bidgenie/wheels` 里的 wheel。
+5. 汇报修复前后、剩余项、日志路径；失败按日志 `pip-failed` / `pip-attempt` 的 `diagnosis.kind` 说明：`network` = 网络/代理/镜像问题（可设 `BIDGENIE_PIP_INDEX_URL`），`version` = 固定版本无可用 wheel（兼容区间已自动重试）。不提权、不装系统软件、不改项目数据。
 
 ## 11. 沟通
 

@@ -2,6 +2,18 @@
 
 本文件记录 `dsh-bidgenie` 每个对外发布版本的变更。版本号规则见开发工作区 `docs/BidGenie-版本号与发布计划-20261128.md`；历史以 git tag + 本文件为准。
 
+## [0.1.0-alpha.9] - 2026-12-01
+
+环境修复（`pdf_libraries` / `word_com` 等依赖安装）改为「尊重本机 pip 配置 + 多源回退」，修复新 VM 上安装失败。
+
+### Fixed
+
+- **不再强制使用清华源**：此前 `env-actions.json` 写死 `--index-url https://pypi.tuna.tsinghua.edu.cn/simple`，会覆盖本机可用的 `pip.ini`；清华源对该网络返回 HTTP 403 时 pip 只报 `(from versions: none)`，导致修复必失败。现在第一次尝试不传 `--index-url`（沿用本机 pip 配置），失败后依次回退 pypi.org → 阿里云 → 清华（两个域名）。
+- 新增 `BIDGENIE_PIP_INDEX_URL`（逗号/分号分隔多个源）供内网/代理环境指定镜像；新增离线安装：`BIDGENIE_WHEELS_DIR` 或 `<DSH_HOME>/data/bidgenie/wheels` 里有 wheel 时优先 `--no-index --find-links`。
+- 每次源尝试 `--retries 1 --timeout 30` 快速失败；尝试之间清空 staging，避免残留半装文件。
+- pip 失败按原因归类（`network` / `blocked` 403 / `unreachable` / `version`），日志写 `pip-attempt`（含源、诊断、stderr 尾部）与 `pip-failed` 汇总（含 Python 版本、全部尝试）；面板/技能提示改为可执行处置（检查网络/代理、指定镜像、放置离线 wheel）。
+- 固定版本在个别 Python/平台上无可用 wheel 时，自动用 `packagesLoose`（同主版本区间）再试一轮。
+
 ## [0.1.0-alpha.8] - 2026-11-30
 
 第二次真机验收（alpha.7，多包 PDF，package-1 全流程）问题修复。

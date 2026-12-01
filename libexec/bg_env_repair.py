@@ -17,10 +17,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -201,6 +204,141 @@ def _run_env_check(workspace: Path, item_ids: Sequence[str]) -> dict[str, Any]:
     return {"exitCode": completed.returncode, "payload": payload, "stdoutTail": (completed.stdout or "")[-1000:], "stderrTail": (completed.stderr or "")[-1000:]}
 
 
+#: pip 失败按原因归类：网络不可达 / 镜像拒绝（403）/ 未返回版本 / 版本不匹配 / 其它。
+#: 面板与日志据此给可执行的处置，而不是统一的「依赖安装失败」（2026-12-01 新 VM 修复失败即无法区分原因）。
+_PIP_NETWORK_RE = re.compile(
+    r"NewConnectionError|Failed to establish a new connection|Name or service not known|getaddrinfo|"
+    r"Temporary failure in name resolution|No route to host|Network is unreachable|"
+    r"Connection (?:refused|reset|aborted|timed out)|ReadTimeout|ConnectTimeout|ProxyError|SSLError|"
+    r"CERTIFICATE_VERIFY_FAILED|IncompleteRead|RemoteDisconnected|EOF occurred|"
+    r"WinError 100(?:51|54|60|61|64|65)|WSAETIMEDOUT|The handshake operation timed out",
+    re.IGNORECASE,
+)
+_PIP_VERSION_RE = re.compile(r"Could not find a version|No matching distribution|from versions:", re.IGNORECASE)
+_PIP_BLOCKED_RE = re.compile(r"403 Client Error|401 Client Error|Forbidden|Could not fetch URL", re.IGNORECASE)
+
+
+def _classify_pip_failure(stderr: str) -> dict[str, str]:
+    text = stderr or ""
+    first = ""
+    for line in text.splitlines():
+        if line.strip().startswith("ERROR:"):
+            first = line.strip()
+            break
+    if not first:
+        for line in text.splitlines():
+            if line.strip():
+                first = line.strip()
+                break
+    if _PIP_NETWORK_RE.search(text):
+        return {"kind": "network", "message": first or "无法连接 pip 源"}
+    if _PIP_BLOCKED_RE.search(text):
+        return {"kind": "blocked", "message": first or "镜像拒绝访问"}
+    if re.search(r"from versions:\s*none", text, re.IGNORECASE):
+        # 镜像不可达/被拦截时 pip 默认只报这一句（403 等细节需 -v 才显示）
+        return {"kind": "unreachable", "message": first or "镜像未返回任何版本"}
+    if _PIP_VERSION_RE.search(text):
+        return {"kind": "version", "message": first or "没有可用版本"}
+    return {"kind": "other", "message": first or "pip 安装失败"}
+
+
+def _pip_index_candidates(actions_doc: Mapping[str, Any]) -> list[dict[str, str]]:
+    """按优先级列出 pip 索引：环境覆盖 → 本机 pip 配置 → 备用镜像。
+
+    ``indexUrl`` 为空表示不传 ``--index-url``，即尊重本机 pip.ini / 环境里的索引
+    （2026-12-01 起默认如此：插件硬编码的镜像可能被限流/403，而本机配置通常可用）。
+    ``BIDGENIE_PIP_INDEX_URL`` 可用逗号/分号/空白分隔多个地址，便于内网/代理环境指定镜像。
+    """
+    candidates: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def add(source: str, url: Any) -> None:
+        text = str(url or "").strip()
+        if text in seen:
+            return
+        seen.add(text)
+        candidates.append({"source": source, "indexUrl": text})
+
+    override = os.environ.get("BIDGENIE_PIP_INDEX_URL") or ""
+    for part in re.split(r"[,;\s]+", override):
+        if part.strip():
+            add("env:BIDGENIE_PIP_INDEX_URL", part)
+    add("pip-default", "")
+    for url in actions_doc.get("fallbackIndexUrls") or []:
+        add("fallback", url)
+    return candidates
+
+
+def _offline_wheels_dirs() -> list[Path]:
+    """本地 wheel 目录（离线修复）：``BIDGENIE_WHEELS_DIR`` 或 ``<DSH_HOME>/data/bidgenie/wheels``。"""
+    dirs: list[Path] = []
+    override = os.environ.get("BIDGENIE_WHEELS_DIR") or ""
+    for part in re.split(r"[;,]+", override):
+        text = part.strip()
+        if text:
+            dirs.append(Path(text).expanduser().resolve())
+    dirs.append(deps.dsh_home() / "data" / "bidgenie" / "wheels")
+    result: list[Path] = []
+    seen: set[str] = set()
+    for directory in dirs:
+        key = str(directory).lower()
+        if key in seen or not directory.is_dir():
+            continue
+        seen.add(key)
+        if any(directory.glob("*.whl")):
+            result.append(directory)
+    return result
+
+
+def _clear_dir(directory: Path) -> None:
+    """清空 staging：多次 pip 尝试之间不能残留上一次的部分安装。"""
+    if not directory.is_dir():
+        return
+    for entry in directory.iterdir():
+        try:
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink()
+        except OSError:
+            continue
+
+
+def _pip_install_once(
+    *,
+    pip: Sequence[str],
+    packages: Sequence[str],
+    staging: Path,
+    timeout_seconds: float,
+    index_url: str | None = None,
+    wheels_dir: Path | None = None,
+) -> dict[str, Any]:
+    command = [*pip, "install", "--disable-pip-version-check", "--no-input", "--upgrade", "--target", str(staging)]
+    if wheels_dir is not None:
+        command.extend(["--no-index", "--find-links", str(wheels_dir)])
+    else:
+        # 快速失败：源不可达/403 时不把 20 分钟预算耗在重试上，便于切换到下一个源。
+        command.extend(["--retries", "1", "--timeout", "30"])
+        if index_url:
+            command.extend(["--index-url", index_url])
+    command.extend(packages)
+    completed = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_seconds,
+        cwd=str(_PLUGIN_ROOT),
+    )
+    return {
+        "command": command,
+        "exitCode": completed.returncode,
+        "stdout": completed.stdout or "",
+        "stderr": completed.stderr or "",
+    }
+
+
 def apply_repair(
     workspace: str | Path,
     *,
@@ -214,7 +352,7 @@ def apply_repair(
     ws = paths.normalize_workspace(workspace)
     actions_doc = load_actions()
     actions = _resolve_actions(actions_doc, item_ids)
-    index_url = str(actions_doc.get("defaultIndexUrl") or "https://pypi.tuna.tsinghua.edu.cn/simple")
+    indexes = _pip_index_candidates(actions_doc)
     target = repair_target()
     staging = target.with_name(target.name + ".new")
     job_id = f"{paths.timestamp14()}-{paths.rand4()}"
@@ -222,7 +360,16 @@ def apply_repair(
     lock_path = ws / LOCK_REL
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     pip = list(pip_command or [sys.executable, "-m", "pip"])
-    _append_log(log_path, job_id, "start", items=sorted(set(item_ids)), actions=[action.get("id") for action in actions], target=str(target))
+    _append_log(
+        log_path,
+        job_id,
+        "start",
+        items=sorted(set(item_ids)),
+        actions=[action.get("id") for action in actions],
+        target=str(target),
+        pythonVersion=platform.python_version(),
+        indexUrls=[str(candidate["indexUrl"]) for candidate in indexes],
+    )
     backup: Path | None = None
     replaced = False
     result: dict[str, Any] = {"ok": False, "command": "env_repair_apply", "jobId": job_id, "logPath": paths.rel_posix(ws, log_path), "target": str(target), "itemIds": sorted(set(item_ids))}
@@ -232,16 +379,134 @@ def apply_repair(
                 shutil.rmtree(staging, ignore_errors=True)
             staging.mkdir(parents=True, exist_ok=True)
             packages: list[str] = []
+            loose_packages: list[str] = []
             imports: list[str] = []
             for action in actions:
                 packages.extend(str(package) for package in action.get("packages") or [])
+                loose = [str(item) for item in action.get("packagesLoose") or []]
+                loose_packages.extend(loose or [str(package) for package in action.get("packages") or []])
                 imports.extend(str(module) for module in action.get("verifyImports") or [])
-            command = [*pip, "install", "--disable-pip-version-check", "--no-input", "--upgrade", "--target", str(staging), "--index-url", index_url, *packages]
-            _append_log(log_path, job_id, "pip-start", command=command, packages=packages)
-            completed = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_seconds, cwd=str(_PLUGIN_ROOT))
-            _append_log(log_path, job_id, "pip-done", exitCode=completed.returncode, stdoutTail=(completed.stdout or "")[-2000:], stderrTail=(completed.stderr or "")[-2000:])
-            if completed.returncode != 0:
-                raise errors.BgError("E_REPAIR_FAILED", "依赖安装失败", hint="查看 env-repair 日志；已回滚未改动旧目录", detail={"jobId": job_id, "exitCode": completed.returncode}, exit_code=errors.EXIT_PRECONDITION)
+            wheels_dirs = _offline_wheels_dirs()
+            attempts: list[dict[str, Any]] = []
+            failure_kinds: list[str] = []
+            failure_messages: list[str] = []
+            deadline = time.monotonic() + float(timeout_seconds)
+            planned = max(1, len(wheels_dirs) + len(indexes) * 2)
+            per_attempt = max(60.0, min(float(timeout_seconds), float(timeout_seconds) / planned))
+            succeeded = False
+
+            def try_install(
+                *,
+                source: str,
+                packages_attempt: Sequence[str],
+                index_url: str | None = None,
+                wheels_dir: Path | None = None,
+            ) -> None:
+                nonlocal succeeded
+                remaining = deadline - time.monotonic()
+                if remaining <= 5:
+                    attempts.append({"source": source, "status": "skipped", "reason": "time budget exhausted"})
+                    _append_log(log_path, job_id, "pip-skip", source=source, reason="time budget exhausted")
+                    return
+                _clear_dir(staging)
+                outcome = _pip_install_once(
+                    pip=pip,
+                    packages=packages_attempt,
+                    staging=staging,
+                    timeout_seconds=min(per_attempt, remaining),
+                    index_url=index_url,
+                    wheels_dir=wheels_dir,
+                )
+                diagnosis = None if outcome["exitCode"] == 0 else _classify_pip_failure(outcome["stderr"])
+                attempts.append(
+                    {
+                        "source": source,
+                        "status": "ok" if outcome["exitCode"] == 0 else "failed",
+                        "exitCode": outcome["exitCode"],
+                        "diagnosis": diagnosis,
+                    }
+                )
+                _append_log(
+                    log_path,
+                    job_id,
+                    "pip-attempt",
+                    source=source,
+                    indexUrl=index_url or "",
+                    wheelsDir=str(wheels_dir) if wheels_dir else "",
+                    exitCode=outcome["exitCode"],
+                    packages=list(packages_attempt),
+                    diagnosis=diagnosis,
+                    stdoutTail=outcome["stdout"][-1000:],
+                    stderrTail=outcome["stderr"][-4000:],
+                )
+                if outcome["exitCode"] == 0:
+                    succeeded = True
+                    return
+                if diagnosis:
+                    failure_kinds.append(str(diagnosis.get("kind") or "other"))
+                    if diagnosis.get("message"):
+                        failure_messages.append(str(diagnosis["message"]))
+
+            # 1) 本地 wheel 目录（离线修复优先，不访问网络）
+            for wheels_dir in wheels_dirs:
+                try_install(source=f"wheels:{wheels_dir}", packages_attempt=packages, wheels_dir=wheels_dir)
+                if succeeded:
+                    break
+            # 2) 依次尝试各源：本机 pip 配置 → 备用镜像（数量由 env-actions 与环境变量决定）
+            if not succeeded:
+                for candidate in indexes:
+                    try_install(
+                        source=str(candidate["source"]),
+                        packages_attempt=packages,
+                        index_url=str(candidate["indexUrl"]),
+                    )
+                    if succeeded:
+                        break
+            # 3) 固定版本在个别 Python/平台上没有 wheel 时，用兼容区间再试一轮
+            if not succeeded and "version" in failure_kinds and loose_packages and loose_packages != packages:
+                for candidate in indexes:
+                    try_install(
+                        source=f"{candidate['source']}:loose",
+                        packages_attempt=loose_packages,
+                        index_url=str(candidate["indexUrl"]),
+                    )
+                    if succeeded:
+                        break
+            if not succeeded:
+                python_version = platform.python_version()
+                primary_kind = failure_kinds[0] if failure_kinds else "other"
+                first_error = next((item for item in failure_messages if item), "pip 安装失败")
+                wheels_hint_dir = deps.dsh_home() / "data" / "bidgenie" / "wheels"
+                connectivity_kinds = {"network", "blocked", "unreachable"}
+                if primary_kind in connectivity_kinds:
+                    hint = (
+                        f"本机访问 pip 源失败（网络/代理/镜像限流 403）：已依次尝试本机 pip 配置与 {len(indexes)} 个源；"
+                        f"请确认该机器能访问外网或已配置代理，也可用 BIDGENIE_PIP_INDEX_URL 指定内网镜像（多个用逗号分隔），"
+                        f"或把 wheel 放到 {wheels_hint_dir} 后重试。"
+                    )
+                elif primary_kind == "version":
+                    hint = (
+                        f"固定版本在 Python {python_version} 上没有可用 wheel，兼容区间与备用镜像均失败；"
+                        f"查看 env-repair 日志的 pip-attempt 事件后反馈维护者。"
+                    )
+                else:
+                    hint = "查看 env-repair 日志中的 pip-attempt 事件；已保留旧目录。"
+                failed_detail = {
+                    "jobId": job_id,
+                    "pythonVersion": python_version,
+                    "attempts": attempts,
+                    "firstError": first_error,
+                    "failureKinds": sorted(set(failure_kinds)),
+                    "hint": hint,
+                }
+                _append_log(log_path, job_id, "pip-failed", **failed_detail)
+                raise errors.BgError(
+                    "E_REPAIR_FAILED",
+                    f"依赖下载失败（Python {python_version}）：{first_error}",
+                    hint=hint,
+                    detail=failed_detail,
+                    exit_code=errors.EXIT_PRECONDITION,
+                )
             probes = _import_probe(sorted(set(imports)), staging)
             _append_log(log_path, job_id, "probe", probes=probes)
             # 按动作分别判定：一个可选动作导入失败（例如 pywin32 的 DLL 目录问题）
@@ -394,6 +659,68 @@ def run_selftest() -> dict[str, Any]:
         actions = load_actions()
         checks.append({"id": "actions_whitelist", "ok": all(action.get("mode") == "auto" for action in actions.get("actions") or []), "detail": [action.get("id") for action in actions.get("actions") or []]})
         checks.append({"id": "target_data_default", "ok": ".new" not in str(repair_target()) and "pylibs" in str(repair_target()), "detail": str(repair_target())})
+        # 镜像回退/环境覆盖/失败归类/离线 wheel 目录（2026-12-01 新 VM 修复失败后补）
+        probe_actions = {
+            "fallbackIndexUrls": ["https://f1/simple", "https://f2/simple", "https://f1/simple"],
+        }
+        candidates = _pip_index_candidates(probe_actions)
+        checks.append(
+            {
+                "id": "pip_index_fallback",
+                "ok": [item["indexUrl"] for item in candidates] == ["", "https://f1/simple", "https://f2/simple"],
+                "detail": candidates,
+            }
+        )
+        old_override = os.environ.get("BIDGENIE_PIP_INDEX_URL")
+        os.environ["BIDGENIE_PIP_INDEX_URL"] = "https://my/simple,https://my2/simple"
+        try:
+            overridden = _pip_index_candidates(probe_actions)
+        finally:
+            if old_override is None:
+                os.environ.pop("BIDGENIE_PIP_INDEX_URL", None)
+            else:
+                os.environ["BIDGENIE_PIP_INDEX_URL"] = old_override
+        checks.append(
+            {
+                "id": "pip_index_env_override",
+                "ok": [item["indexUrl"] for item in overridden][:2] == ["https://my/simple", "https://my2/simple"],
+                "detail": overridden,
+            }
+        )
+        network_case = _classify_pip_failure(
+            "WARNING: Retrying ... NewConnectionError('HTTPSConnection: Failed to establish a new connection')\n"
+            "ERROR: Could not find a version that satisfies the requirement PyMuPDF==1.24.14 (from versions: none)"
+        )
+        version_case = _classify_pip_failure(
+            "ERROR: Could not find a version that satisfies the requirement x==1 (from versions: 2.0, 3.0)\n"
+            "ERROR: No matching distribution found for x==1"
+        )
+        checks.append(
+            {
+                "id": "pip_failure_classify",
+                "ok": network_case["kind"] == "network" and version_case["kind"] == "version",
+                "detail": [network_case, version_case],
+            }
+        )
+        wheels_probe = Path(tmp) / "wheels"
+        wheels_probe.mkdir()
+        (wheels_probe / "dummy-1.0-py3-none-any.whl").write_bytes(b"")
+        old_wheels = os.environ.get("BIDGENIE_WHEELS_DIR")
+        os.environ["BIDGENIE_WHEELS_DIR"] = str(wheels_probe)
+        try:
+            detected_wheels = _offline_wheels_dirs()
+        finally:
+            if old_wheels is None:
+                os.environ.pop("BIDGENIE_WHEELS_DIR", None)
+            else:
+                os.environ["BIDGENIE_WHEELS_DIR"] = old_wheels
+        checks.append(
+            {
+                "id": "offline_wheels_detect",
+                "ok": bool(detected_wheels) and detected_wheels[0] == wheels_probe.resolve(),
+                "detail": [str(item) for item in detected_wheels],
+            }
+        )
         failed = [item for item in checks if not item["ok"]]
         return {"ok": not failed, "command": "env_repair_selftest", "checks": checks, "failed": len(failed)}
     finally:
