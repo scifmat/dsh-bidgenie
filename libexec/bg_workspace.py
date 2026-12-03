@@ -199,7 +199,6 @@ def init_workspace(
         if added:
             document = _rebuild_known_first(document, REGISTRY_KEY_ORDER)
             repaired.extend(f"dsh/registry.json#{key}" for key in added)
-            changed.append("dsh/registry.json")
             if not dry_run:
                 jsonio.write_json_atomic(registry_file, document, lock_timeout=lock_timeout)
         skipped.append("dsh/registry.json")
@@ -228,7 +227,6 @@ def init_workspace(
         if added:
             settings = _rebuild_known_first(settings, tuple(default_user_settings(now_iso)))
             repaired.extend(f"dsh/config/user-settings.json#{key}" for key in added)
-            changed.append("dsh/config/user-settings.json")
             if not dry_run:
                 jsonio.write_json_atomic(settings_file, settings, lock_timeout=lock_timeout)
         skipped.append("dsh/config/user-settings.json")

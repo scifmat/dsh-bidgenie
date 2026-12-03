@@ -19,7 +19,7 @@ description: BidGenie 项目初始化（F2）。当用户上传招标文件后�
    - 用户明确「重新跑一次 / 新建一个」：加 `--new` 强制新建，旧项目保留，可 T11 abort 或 T12 resume。
 5. 一致性自检：`bg_state.py doctor --workspace <ws> --project <projectDir> --json`（只读）；不可用则标注跳过。
 6. 投标人完整度：按 §3 判定并提示，guided 等用户确认，auto 记 warning；不阻断迁移。
-7. T1：`bg_state.py check --to info_extract` 通过后 `bg_state.py transition --to info_extract`；包号从 T3 起才需要 `--package`。成功即 F2 完成，加载 `bg-extract`；`bg-extract` 未注册时如实停在 `info_extract`。
+7. T1：`bg_state.py check --to info_extract` 通过后 `bg_state.py transition --to info_extract`；包号从 T3 起才需要 `--package`。成功后立即 `bg_run_manifest.py --start --workspace <ws> --project <projectDir>`（幂等；失败记 warning 不阻断），再加载 `bg-extract`；`bg-extract` 未注册时如实停在 `info_extract`。
 
 ## 2. 环境自检分级
 

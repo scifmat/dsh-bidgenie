@@ -88,9 +88,15 @@ def _allocate_words(
     *,
     max_word_total: int | None = None,
 ) -> dict[str, list[Any]]:
-    """F5.1.5 字数分配：floor/max 保护、按 scoreWeight share、Σ==total（尾差到最大权重章）。
+    """F5.1.5 字数分配：floor/max 保护、按 scoreWeight share、同权一致、Σ==total。
 
     ``max_word_total`` 用于特殊章节场景：普通章节分摊剩余字数时，单章上限仍按全包总字数计算。
+
+    2026-12-03 P0-4（VM 验收）：旧实现 floor 抬升产生超额后，按 target 降序「整段」从首章扣减，
+    把第一章扣到下限，随后单调化重排又打乱同权组。现改为：
+    1) 先按 share 比例用「水位法」把 Σ 调到 total（超出按各章高于 floor 的余量比例扣）；
+    2) 同一 scoreWeight 的末级统一取组均值（同权字数一致，差 ≤100）；
+    3) 取整到 100 后，尾差优先补给「相对理想值缺口最大」的组，按整组加减并保持权重单调。
     """
     if not leaves:
         raise errors.BgError(errors.E_SCHEMA_INVALID, "大纲没有末级章节，无法分配字数")
@@ -113,73 +119,124 @@ def _allocate_words(
     else:
         shares = [weight / weight_sum for weight in weights]
     targets = [min(max_word, max(floor, total * share)) for share in shares]
-    # 分配剩余（sum < total）给未触顶章节，按 share 比例
-    for _ in range(100):
-        remainder = total - sum(targets)
-        if remainder <= 0:
+    # 1) 水位法：按比例分配剩余 / 扣减超额（不再整段从单章扣）
+    for _ in range(200):
+        diff = total - sum(targets)
+        if abs(diff) <= 1e-9:
             break
-        candidates = [index for index, value in enumerate(targets) if value < max_word]
-        if not candidates:
-            break
-        share_sum = sum(shares[index] for index in candidates)
-        moved = 0
-        for index in candidates:
-            capacity = max_word - targets[index]
-            portion = remainder * (shares[index] / share_sum) if share_sum else remainder / len(candidates)
-            add = min(capacity, portion)
-            targets[index] += add
-            moved += add
-        if moved <= 1e-9:
-            break
-    # 若仍 sum > total（floor 过大/超上限导致），从大章节扣减
-    for _ in range(100):
-        excess = sum(targets) - total
-        if excess <= 1e-9:
-            break
-        candidates = sorted(range(len(targets)), key=lambda index: targets[index], reverse=True)
-        moved = 0
-        for index in candidates:
-            if targets[index] <= floor:
-                continue
-            reduce = min(excess, targets[index] - floor)
-            targets[index] -= reduce
-            excess -= reduce
-            moved += reduce
-            if excess <= 1e-9:
+        if diff > 0:
+            candidates = [index for index, value in enumerate(targets) if value < max_word - 1e-9]
+            capacity = sum(max_word - targets[index] for index in candidates)
+            if not candidates or capacity <= 0:
                 break
-        if moved <= 1e-9:
-            break
-    # 取整到 100 的倍数，尾差调到 scoreWeight 最大的章节，保证 Σ==total
-    int_targets = [max(floor, min(max_word, int(round(value / 100.0)) * 100)) for value in targets]
-    # P1-2：高 scoreWeight 章节不得低于低权重章节；按权重排序后单调分配同组值
-    weight_order = sorted(range(len(int_targets)), key=lambda index: (weights[index], index))
-    ordered_values = sorted(int_targets[index] for index in weight_order)
-    monotonic_targets = [0] * len(int_targets)
-    for position, index in enumerate(weight_order):
-        monotonic_targets[index] = ordered_values[position]
-    int_targets = monotonic_targets
+            for index in candidates:
+                room = max_word - targets[index]
+                targets[index] += min(room, diff * room / capacity)
+        else:
+            excess = -diff
+            candidates = [index for index, value in enumerate(targets) if value > floor + 1e-9]
+            room_sum = sum(targets[index] - floor for index in candidates)
+            if not candidates or room_sum <= 0:
+                break
+            for index in candidates:
+                room = targets[index] - floor
+                targets[index] -= min(room, excess * room / room_sum)
+    # 2) 同权重末级取组均值（保证同权字数一致）
+    groups: dict[float, list[int]] = {}
+    for index, weight in enumerate(weights):
+        groups.setdefault(round(weight, 6), []).append(index)
+    for members in groups.values():
+        average = sum(targets[index] for index in members) / len(members)
+        for index in members:
+            targets[index] = average
+    # 3) 组内取整到 100（同权同值），尾差按「整组」加减，尽量保持组内一致与权重单调
+    ordered_groups = sorted(groups.items(), key=lambda item: item[0])
+    int_targets = [0] * len(targets)
+    for _weight, members in ordered_groups:
+        value = max(floor, min(max_word, int(targets[members[0]] // 100) * 100))
+        for index in members:
+            int_targets[index] = value
     diff = total - sum(int_targets)
-    order = sorted(
-        range(len(int_targets)),
-        key=lambda index: (weights[index], int_targets[index]),
+    group_positions = {weight: position for position, (weight, _members) in enumerate(ordered_groups)}
+    # 尾差优先补给「相对理想值缺口最大」的组，避免把低权组抬到与高权组相同
+    addition_order = sorted(
+        ordered_groups,
+        key=lambda item: targets[item[1][0]] - int_targets[item[1][0]],
         reverse=True,
     )
-    while diff != 0:
-        moved = False
-        for index in order:
-            if diff > 0 and int_targets[index] < max_word:
-                add = min(100, diff, max_word - int_targets[index])
-                int_targets[index] += add
-                diff -= add
-                moved = True
-            elif diff < 0 and int_targets[index] > floor:
-                reduce = min(100, -diff, int_targets[index] - floor)
-                int_targets[index] -= reduce
-                diff += reduce
-                moved = True
-            if diff == 0:
+    subtraction_order = sorted(
+        ordered_groups,
+        key=lambda item: int_targets[item[1][0]] - targets[item[1][0]],
+        reverse=True,
+    )
+    guard = 0
+    while diff != 0 and guard < 1000:
+        guard += 1
+        if 0 < diff < 100:
+            # 非 100 倍数尾差：加到可容纳且不破坏单调的组内最小成员
+            for weight, members in addition_order:
+                position = group_positions[weight]
+                upper = ordered_groups[position + 1][1] if position + 1 < len(ordered_groups) else []
+                upper_value = int_targets[upper[0]] if upper else max_word
+                candidates = [
+                    index
+                    for index in members
+                    if int_targets[index] + diff <= min(max_word, upper_value)
+                ]
+                if not candidates:
+                    continue
+                index = min(candidates, key=lambda item: (int_targets[item], item))
+                int_targets[index] += diff
+                diff = 0
                 break
-        if not moved:
+            break
+        if -100 < diff < 0:
+            for weight, members in subtraction_order:
+                position = group_positions[weight]
+                lower_value = int_targets[ordered_groups[position - 1][1][0]] if position > 0 else floor
+                candidates = [
+                    index
+                    for index in members
+                    if int_targets[index] + diff >= max(floor, lower_value)
+                ]
+                if not candidates:
+                    continue
+                index = max(candidates, key=lambda item: (int_targets[item], -item))
+                int_targets[index] += diff
+                diff = 0
+                break
+            break
+        progressed = False
+        if diff > 0:
+            for weight, members in addition_order:
+                position = group_positions[weight]
+                upper = ordered_groups[position + 1][1] if position + 1 < len(ordered_groups) else []
+                upper_value = int_targets[upper[0]] if upper else max_word
+                value = int_targets[members[0]]
+                if value + 100 > min(max_word, upper_value):
+                    continue
+                capacity = [index for index in members if int_targets[index] + 100 <= max_word]
+                steps = min(len(capacity), diff // 100)
+                for index in capacity[:steps]:
+                    int_targets[index] += 100
+                diff -= 100 * steps
+                progressed = steps > 0
+                break
+        else:
+            for weight, members in subtraction_order:
+                position = group_positions[weight]
+                lower_value = int_targets[ordered_groups[position - 1][1][0]] if position > 0 else floor
+                value = int_targets[members[0]]
+                if value - 100 < max(floor, lower_value):
+                    continue
+                capacity = [index for index in members if int_targets[index] - 100 >= floor]
+                steps = min(len(capacity), (-diff) // 100)
+                for index in capacity[:steps]:
+                    int_targets[index] -= 100
+                diff += 100 * steps
+                progressed = steps > 0
+                break
+        if not progressed:
             break
     return {
         "targets": int_targets,
@@ -678,6 +735,10 @@ NUMBERED_ITEM_RE = re.compile(
     r"(?=；|;|。|$|\s+\d{1,2}[.、](?!\d))"
 )
 ITEM_SCORE_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*分")
+# P0-3：分项标题里混入的评分尾串（「每项得 3 分」「方案满足要求」「未提供不得分」等）
+ITEM_SCORING_TAIL_RE = re.compile(
+    r"(?:得|扣)\s*\d+(?:\.\d+)?\s*分|每项|未提供|不得分|评分标准|评分细则"
+)
 # P2-3：评分标准常用 ①②③ 分项；旧实现只拆 `1.`/`1、`，导致每个评分因素只有 1 个泛化末级。
 CIRCLED_NUMBERS = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
 CIRCLED_ITEM_RE = re.compile(rf"([{CIRCLED_NUMBERS}])\s*(.*?)(?=(?:[{CIRCLED_NUMBERS}])|$)")
@@ -762,6 +823,37 @@ def parse_technical_criteria(text: str, package_id: str) -> list[dict[str, Any]]
     return rows
 
 
+def _strip_item_scoring_tail(title: str) -> str:
+    """P0-3（VM 验收）：去掉 ①②③ 分项标题里混入的评分尾串。
+
+    例：「人员安排；符合项目要求的每项得 3 分」→「人员安排」；
+    「巡检周期，方案满足要求的每项得 2 分」→「巡检周期」；
+    「冗余数据清理措施等内容，分析全面的每项得 1 分」→「冗余数据清理措施」。
+    只切到最近的分句边界；逗号后的内容若是名词并列（如「固定办公、维修场所」）不切。
+    """
+    text = str(title or "").strip()
+    match = ITEM_SCORING_TAIL_RE.search(text)
+    if match:
+        head = text[: match.start()]
+        # 优先切到「；。」等强边界；逗号只在后接评分描述时才切
+        strong = max(head.rfind(separator) for separator in "；;。")
+        if strong >= 0:
+            head = head[:strong]
+        else:
+            comma = max(head.rfind(separator) for separator in "，,")
+            if comma >= 0:
+                tail = head[comma + 1 :].strip()
+                if re.match(r"^(?:符合|满足|方案|分析|内容|应急|按|根据|每项|得分|未提供|不得分)", tail):
+                    head = head[:comma]
+        text = head
+    text = text.strip(" 。；;，,、")
+    if text.endswith("等内容"):
+        text = text[: -len("等内容")].rstrip(" 、，；;。")
+    text = re.sub(r"^(?:需提供|须提供|应提供|提供|包括但不限于|包含但不限于|包括|包含)[:：]?\s*", "", text).strip()
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
 def _itemize_criteria(clause: str, pattern: re.Pattern[str]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for match in pattern.finditer(clause):
@@ -777,6 +869,7 @@ def _itemize_criteria(clause: str, pattern: re.Pattern[str]) -> list[dict[str, A
         title = re.sub(r"[。；;]\s*(?:评分标准|评分细则|根据投标人|根据投标文件|（1）).*$", "", title)
         title = re.sub(r"^[（(][^）)]*[）)]\s*", "", title)
         title = title.strip(" 。；;，,")
+        title = _strip_item_scoring_tail(title)
         items.append({"title": _clean_title(title), "detail": text, "score": score})
     return items
 
@@ -1098,9 +1191,10 @@ def build_outline_draft(
     terminal_quota = max(0, int(quota.get("terminal") or 0)) if with_terminal else 0
 
     parent_nodes: list[dict[str, Any]] = []
+    parent_by_base: dict[str, dict[str, Any]] = {}
     leaf_specs: list[dict[str, Any]] = []
     standard_skipped = 0
-    duplicate_title_ids: list[str] = []
+    merged_parent_titles: list[str] = []
     for crit_index, criterion in enumerate(criteria, start=1):
         _content_clause, skipped_standard_items = _strip_review_standard_section(str(criterion.get("clause") or ""))
         standard_skipped += skipped_standard_items
@@ -1115,6 +1209,7 @@ def build_outline_draft(
             for item in items:
                 item["score"] = round(equal, 2)
         parent_id = str(crit_index)
+        parent_title = _clean_title(criterion["factor"])
         children: list[dict[str, Any]] = []
         for item_index, item in enumerate(items, start=1):
             leaf_id = f"{parent_id}-{item_index}"
@@ -1167,8 +1262,7 @@ def build_outline_draft(
                 child["criterionRefs"][0]["score"] = round(weight_value, 2)
         # P1-4：评分标准要求提供检测报告/偏离表/说明书/承诺函/样品等材料时，
         # 自动增加特殊章节（handling），避免写作阶段编造“已提供/已具备”。
-        parent_title = _clean_title(criterion["factor"])
-        duplicate_title_ids.extend(_rewrite_leaf_titles(children, parent_title))
+        _rewrite_leaf_titles(children, parent_title)
         special_candidate = _special_material_candidate(criterion)
         if special_candidate is not None:
             children.append(
@@ -1179,30 +1273,66 @@ def build_outline_draft(
                     candidate=special_candidate,
                 )
             )
-        parent_nodes.append(
-            {
-                "id": parent_id,
-                "title": _clean_title(criterion["factor"]),
-                "level": 1,
-                "kind": "parent",
-                "order": crit_index,
-                "criterionRefs": [
-                    {
-                        "criterionId": criterion["criterionId"],
-                        "factor": criterion["factor"],
-                        "itemText": criterion["itemText"],
-                        "score": round(float(criterion["score"]), 2),
-                        "sourceRef": criterion["sourceRef"],
-                    }
-                ],
-                "scoreWeight": round(sum(weights), 2),
-                "priority": "P0" if float(criterion["score"]) >= 10 else "P1",
-                "contentRequirements": [],
-                "completion": _default_completion(),
-                "children": children,
-                "extensions": {},
-            }
-        )
+        # P0-2（VM 验收）：同一基名的评审因素（如「项目需求分析及理解（运行维护方案）」
+        # 与「…（服务实施计划和服务保障方案）」）合并为一个一级章节，子项并入，
+        # 避免目录出现两个同名章；criterionRefs 保留每条评分因素。
+        merged = parent_by_base.get(parent_title)
+        if merged is not None:
+            offset = len(merged["children"])
+            for local_index, child in enumerate(children, start=offset + 1):
+                child["order"] = local_index
+                child["id"] = f"{merged['id']}-{local_index}"
+            merged["children"].extend(children)
+            merged["criterionRefs"].append(
+                {
+                    "criterionId": criterion["criterionId"],
+                    "factor": criterion["factor"],
+                    "itemText": criterion["itemText"],
+                    "score": round(float(criterion["score"]), 2),
+                    "sourceRef": criterion["sourceRef"],
+                }
+            )
+            merged["scoreWeight"] = round(float(merged.get("scoreWeight") or 0) + sum(weights), 2)
+            merged_parent_titles.append(parent_title)
+            continue
+        node = {
+            "id": parent_id,
+            "title": parent_title,
+            "level": 1,
+            "kind": "parent",
+            "order": crit_index,
+            "criterionRefs": [
+                {
+                    "criterionId": criterion["criterionId"],
+                    "factor": criterion["factor"],
+                    "itemText": criterion["itemText"],
+                    "score": round(float(criterion["score"]), 2),
+                    "sourceRef": criterion["sourceRef"],
+                }
+            ],
+            "scoreWeight": round(sum(weights), 2),
+            "priority": "P0" if float(criterion["score"]) >= 10 else "P1",
+            "contentRequirements": [],
+            "completion": _default_completion(),
+            "children": children,
+            "extensions": {},
+        }
+        parent_nodes.append(node)
+        parent_by_base[parent_title] = node
+
+    # 合并后父级编号/顺序与末级 id 重新连续化（order 必须等于同级序号）
+    for parent_index, parent in enumerate(parent_nodes, start=1):
+        parent["id"] = str(parent_index)
+        parent["order"] = parent_index
+        for child_index, child in enumerate(parent.get("children") or [], start=1):
+            child["id"] = f"{parent_index}-{child_index}"
+            child["order"] = child_index
+    duplicate_leaf_ids = [
+        str(child.get("id") or "")
+        for parent in parent_nodes
+        for child in parent.get("children") or []
+        if str(child.get("title") or "").endswith("（分项响应）")
+    ]
 
     # 单章上限 8000 时，叶子太少会导致 Σ 无法达到 expectedWordCount（例如 50000/6 被
     # 截成 48000）。此时拆分分值最大的叶子，保持父级分值不变。
@@ -1247,11 +1377,25 @@ def build_outline_draft(
         ]
 
     # 图表配额预填：table 优先；mermaid 顺延；terminal 仅在 --with-terminal 时预填。
+    # P2-3：按图表总数把图表均匀铺到全部末级（旧实现从第一个末级开始轮转，10 张图全挤在前两章）。
+    total_figures = (
+        min(table_quota, len(leaf_specs))
+        + min(mermaid_quota, len(leaf_specs))
+        + min(terminal_quota, len(leaf_specs))
+    )
+    figure_sequence = 0
+
     def add_figure(plan_type: str, count: int, subtype: str | None = None) -> None:
-        for offset in range(count):
+        nonlocal figure_sequence
+        for _offset in range(count):
             if not leaf_specs:
                 return
-            leaf = leaf_specs[offset % len(leaf_specs)]
+            index = min(
+                (figure_sequence * len(leaf_specs)) // max(1, total_figures),
+                len(leaf_specs) - 1,
+            )
+            figure_sequence += 1
+            leaf = leaf_specs[index]
             caption = _figure_caption(str(leaf["title"]), plan_type)
             plan = {
                 "anchorId": f"fig-{leaf['id']}-{len(leaf['figurePlan']) + 1:02d}",
@@ -1309,10 +1453,12 @@ def build_outline_draft(
     draft["extensions"]["rewriteHints"] = {
         "leafTitleCount": len(skeleton_leaf_ids),
         "figureCount": figure_count,
-        "duplicateParentTitleIds": duplicate_title_ids,
+        "mergedParentTitles": sorted(set(merged_parent_titles)),
+        "duplicateLeafTitleIds": duplicate_leaf_ids,
         "note": (
-            "骨架标题/图表题注均需按本包 06/09 事实改写；duplicateParentTitleIds 为与父级同名"
-            "（已临时补「分项响应」，仍建议改写）；图表 purpose/caption 为骨架建议，按正文实际调整"
+            "骨架标题/图表题注均需按本包 06/09 事实改写；mergedParentTitles 为同基名评审因素已合并的一级章节，"
+            "duplicateLeafTitleIds 为与父级同名（已临时补「分项响应」，仍建议改写）；"
+            "图表 purpose/caption 为骨架建议，已按章节均匀铺开，按正文实际调整"
         ),
     }
     return normalize_outline(draft, package_meta=package_meta, project_name=project_name, package_id=package_id)
@@ -1826,6 +1972,76 @@ def run_selftest() -> dict[str, Any]:
         if len(special_children) != 2:
             raise AssertionError(f"P1-4 特殊章节不应挤掉普通末级：{[child.get('title') for child in special_children]}")
         checks.append("init_draft_special_chapter")
+        # P0-3（VM 验收）：①②③ 分项标题不得混入「每项得 N 分 / 符合项目要求」等评分尾串
+        tail_clause = (
+            "供应商针对本项目的重点、难点，满足采购需求但不限于：①运行维护方案②性能优化方案③人员安排；"
+            "符合项目要求的每项得 3 分，最多得 9 分；未提供不得分。"
+        )
+        tail_titles = [item["title"] for item in _split_criteria_items(tail_clause)]
+        if tail_titles != ["运行维护方案", "性能优化方案", "人员安排"]:
+            raise AssertionError(f"P0-3 评分尾串未从分项标题清除：{tail_titles}")
+        tail_titles_2 = [
+            item["title"]
+            for item in _split_criteria_items(
+                "包括：①巡检内容②巡检技术方式③巡检周期，方案满足要求的每项得 2 分，最多得 6 分。"
+            )
+        ]
+        if tail_titles_2 != ["巡检内容", "巡检技术方式", "巡检周期"]:
+            raise AssertionError(f"P0-3 逗号后的评分描述未清除：{tail_titles_2}")
+        checks.append("init_draft_scoring_tail_stripped")
+        # P0-2（VM 验收）：同基名评审因素（括号内容不同）合并为一个一级章节，子项并入
+        merge_07 = (
+            "# 评分标准\n\n## 技术评分标准\n\n"
+            "| 评审因素 | 分值 | 评分标准 |\n|---|---|---|\n"
+            "| 项目需求分析及理解（运行维护方案） | 9 | ①运行维护方案②性能优化方案③人员安排；每项得 3 分。 |\n"
+            "| 项目需求分析及理解（服务实施计划和服务保障方案） | 9 | ①服务实施计划②运维方案③服务保障方案；每项得 3 分。 |\n"
+            "| 合计 | 18分 | 与技术总分一致 |\n"
+        )
+        (extraction_dir / "07-Evaluation-Criteria.md").write_text(merge_07, encoding="utf-8")
+        merge_meta = dict(init_meta)
+        merge_meta["expectedWordCount"] = 30000
+        merge_draft = build_outline_draft(
+            project_dir=project_dir,
+            package_id="package-1",
+            package_meta=merge_meta,
+            project={"projectName": "M5 大纲自检项目"},
+        )
+        merge_parents = merge_draft.get("chapters") or []
+        if [node.get("title") for node in merge_parents] != ["项目需求分析及理解"]:
+            raise AssertionError(f"P0-2 同基名父级未合并：{[node.get('title') for node in merge_parents]}")
+        merged_node = merge_parents[0]
+        if len(merged_node.get("children") or []) != 6:
+            raise AssertionError(f"P0-2 合并后末级数不正确：{len(merged_node.get('children') or [])}")
+        if len(merged_node.get("criterionRefs") or []) != 2 or float(merged_node.get("scoreWeight") or 0) != 18.0:
+            raise AssertionError(f"P0-2 合并后 criterionRefs/scoreWeight 不正确：{merged_node.get('criterionRefs')} {merged_node.get('scoreWeight')}")
+        if any(
+            child.get("title") in ("项目需求分析及理解",)
+            for child in merged_node.get("children") or []
+        ):
+            raise AssertionError("P0-2 合并后末级标题仍与父级同名")
+        hints = (merge_draft.get("extensions") or {}).get("rewriteHints") or {}
+        if hints.get("mergedParentTitles") != ["项目需求分析及理解"]:
+            raise AssertionError(f"P0-2 rewriteHints 未标注合并：{hints}")
+        checks.append("init_draft_duplicate_parent_merged")
+        # P0-4（VM 验收）：等权 6 章 + floor 抬升场景，首章不能被扣到下限；同权差 ≤100
+        equal_alloc = _allocate_words([{"scoreWeight": 3.0} for _ in range(6)], 29600, max_word_total=30000)
+        equal_targets = equal_alloc["targets"]
+        if sum(equal_targets) != 29600 or max(equal_targets) - min(equal_targets) > 100:
+            raise AssertionError(f"P0-4 等权 6 章分配不均：{equal_targets}")
+        if equal_targets[0] < sum(equal_targets) / len(equal_targets):
+            raise AssertionError(f"P0-4 首章低于均值：{equal_targets}")
+        mixed_targets = _allocate_words(
+            [{"scoreWeight": 3.0} for _ in range(6)] + [{"scoreWeight": 1.0} for _ in range(10)],
+            30000,
+            max_word_total=30000,
+        )["targets"]
+        if sum(mixed_targets) != 30000:
+            raise AssertionError(f"P0-4 混合权重字数合计不正确：{sum(mixed_targets)}")
+        if max(mixed_targets[:6]) - min(mixed_targets[:6]) > 100 or max(mixed_targets[6:]) - min(mixed_targets[6:]) > 100:
+            raise AssertionError(f"P0-4 同权章节字数不一致：{mixed_targets}")
+        if min(mixed_targets[:6]) < max(mixed_targets[6:]):
+            raise AssertionError(f"P0-4 高权重章节低于低权重章节：{mixed_targets}")
+        checks.append("allocate_words_grouped")
         return {"ok": True, "selftest": {"script": "bg_outline_apply.py", "checks": checks}}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

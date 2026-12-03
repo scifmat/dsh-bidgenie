@@ -282,6 +282,28 @@ def _map_pua_symbols(text: str, stats: dict[str, int]) -> str:
     return _PUA_RE.sub(replace, text)
 
 
+def _map_docx_pua_text(text: str, stats: dict[str, Any]) -> str:
+    """P0-1（VM 验收）：docx 里 `<w:rFonts w:ascii="Wingdings"/>` + `<w:t>\\uf0fe</w:t>`
+    形式的私有区勾选符号，转换后不可见。这里映射成 ☑/□（映射不到的原样保留并计数）。
+
+    与 PDF 的 ``_map_pua_symbols`` 分开统计，便于 manifest 明确区分 docx Wingdings 丢失风险。
+    """
+    def replace(match: re.Match[str]) -> str:
+        code = f"{ord(match.group(0)):04x}"
+        mapped = _SYMBOL_MAP.get(code)
+        if mapped:
+            stats["symbolsMapped"] = int(stats.get("symbolsMapped") or 0) + 1
+            stats["puaSymbolsMapped"] = int(stats.get("puaSymbolsMapped") or 0) + 1
+            if mapped in _CHECKBOX_GLYPHS:
+                stats["checkboxesPreserved"] = int(stats.get("checkboxesPreserved") or 0) + 1
+            return mapped
+        stats["symbolsUnmapped"] = int(stats.get("symbolsUnmapped") or 0) + 1
+        stats["puaSymbolsUnmapped"] = int(stats.get("puaSymbolsUnmapped") or 0) + 1
+        return match.group(0)
+
+    return _PUA_RE.sub(replace, text)
+
+
 def _local_name(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
@@ -318,6 +340,8 @@ def _paragraph_text(paragraph: Any, *, markdown_emphasis: bool = False, stats: d
     stats.setdefault("symbolsMapped", 0)
     stats.setdefault("symbolsUnmapped", 0)
     stats.setdefault("checkboxesPreserved", 0)
+    stats.setdefault("puaSymbolsMapped", 0)
+    stats.setdefault("puaSymbolsUnmapped", 0)
     field_stack: list[dict[str, Any]] = []
     pending_skip_glyph = [False]
 
@@ -397,7 +421,7 @@ def _paragraph_text(paragraph: Any, *, markdown_emphasis: bool = False, stats: d
                     continue
                 pending_skip_glyph[0] = False
                 if text:
-                    pieces.append(text)
+                    pieces.append(_map_docx_pua_text(text, stats) if _PUA_RE.search(text) else text)
                 continue
             if local in ("drawing", "pict", "object", "oleObject"):
                 # 图片/文本框/嵌入对象由文档级扫描与其他分支处理，不在此递归
@@ -450,11 +474,12 @@ def _textbox_text(content: Any) -> tuple[str, int]:
 
 
 def _cell_text(cell: Any, textbox_sink: Any = None, stats: dict[str, Any] | None = None) -> str:
-    parts = [
-        _paragraph_text(paragraph, markdown_emphasis=False, stats=stats)
-        for paragraph in cell.paragraphs
-        if _paragraph_text(paragraph, markdown_emphasis=False, stats=stats).strip()
-    ]
+    parts: list[str] = []
+    for paragraph in cell.paragraphs:
+        # 只调用一次（旧实现条件与取值各调一次，符号/合并单元格统计会翻倍）
+        text = _paragraph_text(paragraph, markdown_emphasis=False, stats=stats)
+        if text.strip():
+            parts.append(text)
     if textbox_sink is not None:
         parts.extend(textbox_sink(cell._tc))
     text = " ".join(part for part in parts if part)
@@ -467,8 +492,14 @@ def _table_to_markdown(
     textbox_sink: Any = None,
     stats: dict[str, Any] | None = None,
 ) -> tuple[str, list[str]]:
-    """表格→GFM；合并单元格（gridSpan/vMerge）只保留首格内容并记录位置 warning（结构已展平）。"""
+    """表格→GFM；合并单元格（gridSpan/vMerge）保留首格内容、其余留空并记录 warning。
+
+    P1-5（VM 验收）：旧实现遍历 ``table.rows/row.cells``，python-docx 会把纵向合并的
+    起始格文本重复返回给每个延续格，导致同一评分句在 Markdown 里重复多行；现改为直接
+    遍历 ``w:tr``/``w:tc``，纵向合并延续格只输出空串，横向合并（gridSpan）按跨度补空列。
+    """
     from docx.oxml.ns import qn
+    from docx.table import _Cell
 
     warnings: list[str] = []
     stats = stats if stats is not None else {}
@@ -478,14 +509,9 @@ def _table_to_markdown(
     stats["tableSeq"] = table_number
     rows: list[list[str]] = []
     merge_details: list[str] = []
-    previous_texts: list[str] = []
-    for row_index, row in enumerate(table.rows):
-        seen_tcs: set[int] = set()
+    for row_index, tr in enumerate(table._tbl.findall(qn("w:tr"))):
         cells: list[str] = []
-        row_texts: list[str] = []
-        for column_index, cell in enumerate(row.cells):
-            tc = cell._tc
-            tc_id = id(tc)
+        for column_index, tc in enumerate(tr.findall(qn("w:tc"))):
             tc_pr = tc.find(qn("w:tcPr"))
             grid_span = 1
             v_merge = None
@@ -496,31 +522,26 @@ def _table_to_markdown(
                 v_merge_element = tc_pr.find(qn("w:vMerge"))
                 if v_merge_element is not None:
                     v_merge = v_merge_element.get(qn("w:val")) or "continue"
-            if tc_id in seen_tcs:
-                # 同一 tc 在 gridSpan 范围内重复出现：内容已在首格保留，展平为空
-                stats["mergedCellsFlattened"] += 1
-                if len(merge_details) < 8:
-                    merge_details.append(
-                        f"merged_cells_flattened:table{table_number}:row{row_index + 1}:col{column_index + 1}:gridSpan={grid_span}"
-                    )
-                cells.append("")
-                row_texts.append("")
-                continue
-            seen_tcs.add(tc_id)
-            text = _cell_text(cell, textbox_sink, stats)
+            text = _cell_text(_Cell(tc, table), textbox_sink, stats)
             if v_merge == "continue":
+                # 纵向合并延续格：内容已在起始格，留空避免重复行
                 stats["mergedCellsFlattened"] += 1
                 if len(merge_details) < 8:
                     merge_details.append(
                         f"merged_cells_flattened:table{table_number}:row{row_index + 1}:col{column_index + 1}:vMerge=continue"
                     )
-                above = previous_texts[column_index] if column_index < len(previous_texts) else ""
-                if not text or text == above:
-                    text = ""
+                text = ""
+            if grid_span > 1:
+                stats["mergedCellsFlattened"] += grid_span - 1
+                if len(merge_details) < 8:
+                    merge_details.append(
+                        f"merged_cells_flattened:table{table_number}:row{row_index + 1}:col{column_index + 1}:gridSpan={grid_span}"
+                    )
+                cells.append(text)
+                cells.extend([""] * (grid_span - 1))
+                continue
             cells.append(text)
-            row_texts.append(text)
         rows.append(cells)
-        previous_texts = row_texts
     if stats["mergedCellsFlattened"]:
         warnings.append("merged_cells_flattened")
         warnings.extend(merge_details)
@@ -666,6 +687,8 @@ def _docx_to_markdown(path: Path, project_dir: Path) -> dict[str, Any]:
         "symbolsMapped": 0,
         "symbolsUnmapped": 0,
         "checkboxesPreserved": 0,
+        "puaSymbolsMapped": 0,
+        "puaSymbolsUnmapped": 0,
         "mergedCellsFlattened": 0,
         "tableSeq": 0,
     }
@@ -677,6 +700,8 @@ def _docx_to_markdown(path: Path, project_dir: Path) -> dict[str, Any]:
         for content in _textbox_content_list(element):
             textbox_found += 1
             text, raw_chars = _textbox_text(content)
+            if _PUA_RE.search(text):
+                text = _map_docx_pua_text(text, stats)
             if not text:
                 textbox_empty += 1
                 continue
@@ -779,6 +804,11 @@ def _docx_to_markdown(path: Path, project_dir: Path) -> dict[str, Any]:
         warnings.append(f"symbols_unmapped:{stats['symbolsUnmapped']}")
     if stats["checkboxesPreserved"]:
         warnings.append(f"checkboxes_preserved:{stats['checkboxesPreserved']}")
+    # P0-1：docx Wingdings 私有区勾选符号（w:t 里的 U+F0FE/U+F0A8）已显式计数并映射
+    if stats.get("puaSymbolsMapped"):
+        warnings.append(f"pua_symbols_mapped:{stats['puaSymbolsMapped']}")
+    if stats.get("puaSymbolsUnmapped"):
+        warnings.append(f"pua_symbols_unmapped:{stats['puaSymbolsUnmapped']}")
     if stats["mergedCellsFlattened"]:
         warnings.append(f"merged_cells_flattened_total:{stats['mergedCellsFlattened']}")
     if unsupported_shapes:
@@ -799,9 +829,25 @@ def _docx_to_markdown(path: Path, project_dir: Path) -> dict[str, Any]:
     # P2-4（2026-11-29 验收）：表格结构/形状丢失不改变 quality（文本保真口径），单列复核提示，
     # 避免「quality=good」被误读为「表格结构无损」。
     review_hints: list[str] = []
-    if stats["mergedCellsFlattened"] > 50:
+    if stats.get("puaSymbolsMapped"):
         review_hints.append(
-            f"表格合并单元格 {stats['mergedCellsFlattened']} 处已展平，表头/合计行建议人工复核"
+            f"Wingdings 私有区符号 {stats['puaSymbolsMapped']} 个已映射为 ☑/□，勾选状态请按原文核对"
+        )
+    if stats.get("puaSymbolsUnmapped"):
+        review_hints.append(
+            f"Wingdings 私有区符号 {stats['puaSymbolsUnmapped']} 个未映射（原字符保留），勾选/选项需人工核对"
+        )
+    if stats["mergedCellsFlattened"]:
+        affected_tables = sorted(
+            {
+                int(match.group(1))
+                for item in warnings
+                if (match := re.match(r"merged_cells_flattened:table(\d+):", str(item)))
+            }
+        )
+        table_label = f"（表 {','.join(str(number) for number in affected_tables[:8])} 等）" if affected_tables else ""
+        review_hints.append(
+            f"表格合并单元格 {stats['mergedCellsFlattened']} 处已展平{table_label}，表头/合计行/评分句建议人工复核"
         )
     if unsupported_shapes:
         review_hints.append(f"{unsupported_shapes} 个形状非图片/文本框，未提取，原文内容需人工核对")
@@ -819,6 +865,8 @@ def _docx_to_markdown(path: Path, project_dir: Path) -> dict[str, Any]:
         "symbolsMapped": stats["symbolsMapped"],
         "symbolsUnmapped": stats["symbolsUnmapped"],
         "checkboxesPreserved": stats["checkboxesPreserved"],
+        "puaSymbolsMapped": int(stats.get("puaSymbolsMapped") or 0),
+        "puaSymbolsUnmapped": int(stats.get("puaSymbolsUnmapped") or 0),
         "mergedCellsFlattened": stats["mergedCellsFlattened"],
         "unsupportedShapes": unsupported_shapes,
         "shapesDetected": shapes_detected,
@@ -1646,9 +1694,22 @@ def _pdf_to_markdown(path: Path, project_dir: Path | None = None) -> dict[str, A
     if text_chars < PDF_MIN_TEXT_CHARS:
         warnings.append("scanned_unsupported")
         quality = "scanned_unsupported"
+    # P1-7（VM 验收）：抽样估算「可能漏识别的表格」要显式进 reviewHints，供 F3 按页核对
+    review_hints: list[str] = []
+    estimated_tables = table_recheck.get("estimatedTables")
+    if isinstance(estimated_tables, int) and estimated_tables > tables + 5:
+        review_hints.append(
+            f"PDF 表格估计 {estimated_tables} 张、已识别 {tables} 张（估算值，差约 {estimated_tables - tables} 张）；"
+            "提取前按 pdfplumber 重建页或原文核对，重点看采购清单/评分标准表"
+        )
+    if coverage["fallbackPages"]:
+        review_hints.append(
+            f"第 {','.join(str(page) for page in coverage['fallbackPages'][:10])} 页触发回退文本，关键字段需按原文核对"
+        )
     return {
         "markdown": markdown,
         "warnings": warnings,
+        "reviewHints": review_hints,
         "headings": _count_headings(markdown),
         "tables": tables,
         "images": int((enhance.get("stats") or {}).get("images") or 0),
@@ -2036,6 +2097,8 @@ def convert_files(
                 "symbolsMapped": int(existing.get("symbolsMapped") or 0) if existing else 0,
                 "symbolsUnmapped": int(existing.get("symbolsUnmapped") or 0) if existing else 0,
                 "checkboxesPreserved": int(existing.get("checkboxesPreserved") or 0) if existing else 0,
+                "puaSymbolsMapped": int(existing.get("puaSymbolsMapped") or 0) if existing else 0,
+                "puaSymbolsUnmapped": int(existing.get("puaSymbolsUnmapped") or 0) if existing else 0,
                 "mergedCellsFlattened": int(existing.get("mergedCellsFlattened") or 0) if existing else 0,
                 "unsupportedShapes": int(existing.get("unsupportedShapes") or 0) if existing else 0,
                 "warnings": list(existing.get("warnings") or []) if existing else [],
@@ -2163,6 +2226,8 @@ def convert_files(
                     "symbolsMapped": int(outcome.get("symbolsMapped") or 0),
                     "symbolsUnmapped": int(outcome.get("symbolsUnmapped") or 0),
                     "checkboxesPreserved": int(outcome.get("checkboxesPreserved") or 0),
+                    "puaSymbolsMapped": int(outcome.get("puaSymbolsMapped") or 0),
+                    "puaSymbolsUnmapped": int(outcome.get("puaSymbolsUnmapped") or 0),
                     "mergedCellsFlattened": int(outcome.get("mergedCellsFlattened") or 0),
                     "unsupportedShapes": int(outcome.get("unsupportedShapes") or 0),
                     "warnings": warnings,
@@ -2450,6 +2515,13 @@ def _build_test_docx(target: Path, *, variant: str = "first") -> None:
         '<w:sdtContent><w:r><w:t>☐</w:t></w:r></w:sdtContent></w:sdt></w:p>'
     )
     document.element.body.append(parse_xml(symbol_paragraph))
+    # P0-1 fixture：Wingdings 私有区字符写在 w:t 里（非 w:sym），转换后必须变成可见 ☑
+    pua_paragraph = (
+        f'<w:p xmlns:w="{w_ns}"><w:r><w:rPr>'
+        '<w:rFonts w:ascii="Wingdings" w:eastAsia="Wingdings" w:hAnsi="Wingdings"/></w:rPr>'
+        '<w:t>\uf0fe</w:t></w:r><w:r><w:t>不接受联合体</w:t></w:r></w:p>'
+    )
+    document.element.body.append(parse_xml(pua_paragraph))
     document.element.body.append(parse_xml(legacy_checkbox))
     document.element.body.append(parse_xml(w14_checkbox))
     merged = document.add_table(rows=2, cols=3)
@@ -2534,6 +2606,7 @@ def run_selftest() -> dict[str, Any]:
             "表格文本框：技术要求第1项",
             "☑不允许",
             "☐",
+            "☑不接受联合体",
         ):
             if expected not in content:
                 raise AssertionError(f"docx markdown 缺少：{expected!r}")
@@ -2562,10 +2635,14 @@ def run_selftest() -> dict[str, Any]:
         warnings_text = " ".join(str(item) for item in docx_entry.get("warnings") or [])
         if int(docx_entry.get("symbolsMapped") or 0) < 1 or int(docx_entry.get("checkboxesPreserved") or 0) < 2:
             raise AssertionError(f"符号/复选框保真计数不正确：{docx_entry}")
+        if int(docx_entry.get("puaSymbolsMapped") or 0) < 1:
+            raise AssertionError(f"docx Wingdings 私有区符号未映射：{docx_entry}")
         if int(docx_entry.get("mergedCellsFlattened") or 0) < 1 or int(docx_entry.get("unsupportedShapes") or 0) < 1:
             raise AssertionError(f"合并单元格/形状保真计数不正确：{docx_entry}")
         if "symbols_mapped:" not in warnings_text or "checkboxes_preserved:" not in warnings_text:
             raise AssertionError(f"manifest 缺少符号/复选框 warning：{warnings_text}")
+        if "pua_symbols_mapped:" not in warnings_text:
+            raise AssertionError(f"manifest 缺少 Wingdings 私有区符号 warning：{warnings_text}")
         if "merged_cells_flattened:" not in warnings_text or "unsupported_shape:" not in warnings_text:
             raise AssertionError(f"manifest 缺少合并单元格/形状 warning：{warnings_text}")
         checks.append("fidelity_markers")

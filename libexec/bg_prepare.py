@@ -710,6 +710,8 @@ ALIASES: dict[str, str] = {
     "exportStyle": "exportStyleProfile",
     "export_style_profile": "exportStyleProfile",
     "styleProfile": "exportStyleProfile",
+    "package_name": "packageName",
+    "packageTitle": "packageName",
 }
 
 
@@ -746,6 +748,7 @@ def normalize_answers(raw: Any, *, allow_network_images: bool) -> dict[str, Any]
             "exportStyleProfile",
             "valueSource",
             "allowNetworkImages",
+            "packageName",
         ):
             provided[canonical] = value
         elif str(key) in FIGURE_KEYS:
@@ -793,6 +796,8 @@ def normalize_answers(raw: Any, *, allow_network_images: bool) -> dict[str, Any]
         result["allowNetworkImages"] = bool(provided["allowNetworkImages"])
     if "exportStyleProfile" in provided:
         result["exportStyleProfile"] = str(provided["exportStyleProfile"] or "").strip()
+    if "packageName" in provided:
+        result["packageName"] = str(provided["packageName"] or "").strip()[:120]
     if "valueSource" in provided:
         value = provided["valueSource"]
         if not isinstance(value, Mapping):
@@ -1395,6 +1400,25 @@ def _style_ids(kind: str) -> list[str]:
     return ids
 
 
+def derive_package_name(
+    *,
+    texts: Mapping[str, str],
+    project_name: str,
+    package_id: str,
+    package_count: int,
+) -> str:
+    """P1-8（VM 验收）：多包时优先取 06 提取稿「标段名称」，单包沿用项目名。"""
+    if package_count <= 1:
+        return project_name
+    text_06 = str(texts.get("06") or "")
+    match = re.search(r"标段名称\s*[:：]\s*([^\n|]{2,80})", text_06)
+    if match:
+        name = re.sub(r"\s+", " ", match.group(1)).strip(" 　")
+        if name and name not in ("无", "未提及", "/", "-", "—"):
+            return name
+    return f"{project_name}（{package_id}）"
+
+
 def build_package_meta(
     *,
     project_dir: Path,
@@ -1413,7 +1437,28 @@ def build_package_meta(
     auto_sources = auto_fill.get("valueSource") if isinstance(auto_fill, Mapping) and isinstance(auto_fill.get("valueSource"), Mapping) else {}
     package_no = int(PACKAGE_ID_RE.match(package_id).group(1))
     project_name = str(project.get("projectName") or "").strip() or "未命名项目"
-    package_name = project_name if int(project.get("packageCount") or 1) <= 1 else f"{project_name}（{package_id}）"
+    package_count = int(project.get("packageCount") or 1)
+    auto_package_name = project_name if package_count <= 1 else f"{project_name}（{package_id}）"
+    package_name_basis = "default"
+    if str(answers.get("packageName") or "").strip():
+        package_name = str(answers["packageName"]).strip()[:120]
+        package_name_basis = "user"
+    elif (
+        existing_meta
+        and str((((existing_meta.get("extensions") or {}).get("packageNameBasis") or {}).get("source") or "")) == "user"
+        and str(existing_meta.get("packageName") or "").strip()
+    ):
+        package_name = str(existing_meta["packageName"])
+        package_name_basis = "user"
+    else:
+        package_name = derive_package_name(
+            texts=texts,
+            project_name=project_name,
+            package_id=package_id,
+            package_count=package_count,
+        )
+        if package_name != auto_package_name:
+            package_name_basis = "extracted"
     assumptions: list[str] = []
     value_source: dict[str, str] = {key: "agent-default" for key in state_lib.PACKAGE_VALUE_SOURCE_KEYS}
     for key, source in (answers.get("valueSource") or {}).items():
@@ -1622,6 +1667,11 @@ def build_package_meta(
     extensions: dict[str, Any] = {}
     if assumptions:
         extensions["assumptions"] = assumptions
+    if package_name_basis != "default":
+        extensions["packageNameBasis"] = {"value": package_name, "source": package_name_basis}
+        if package_name_basis == "extracted":
+            assumptions.append(f"packageName：取自 06 标段名称「{package_name}」（extracted）")
+            extensions["assumptions"] = assumptions
     extensions["wordCountTier"] = {
         "value": expected_word_count,
         "knownTier": word_tier_known,
@@ -1844,6 +1894,14 @@ PACKAGE_SCOPE_RE = re.compile(r"第\s*(\d+(?:\s*(?:[—\-~～至到、,，和及
 PACKAGE_SCOPE_NEGATION_RE = re.compile(r"不适用于本包|本包未要求|本包未提及|本包不适用|不适用本包")
 #: 程序性/条件性文本（不是"要求投标人具备什么"），不计入缺口
 QUALIFICATION_NOISE_RE = re.compile(r"审查|由采购人|招标代理|按照招标文件|未提供|不符|评标|评审程序|材料清单")
+#: P1-2（VM 验收）：否定式资格条款（「未设置企业资质等级要求」「特定资格要求：无」）不是缺口
+QUALIFICATION_NEGATIVE_RE = re.compile(
+    r"未设置|不要求|无要求|不作要求|不适用|无需(?:提供|具备)?|未要求|没有要求|要求[:：]\s*(?:无|不适用)"
+)
+#: P1-2：承接上一条要求的补充片段（「并提供资质证书扫描件」），合并进上一条而不是新缺口
+QUALIFICATION_FRAGMENT_RE = re.compile(
+    r"^(?:并|且|及|同时|另|还|并应|并须)?\s*(?:须|应|需|必须)?提供(?:有效的?|相应的?|相关的?)?"
+)
 #: 产品/技术标准条款（GB/T、产品规格、材料性能等）不是投标人资格，排除
 QUALIFICATION_PRODUCT_STANDARD_RE = re.compile(
     r"GB\s*/?\s*T?\s*\d|国家标准|行业标准|产品|材料|设备|规格|型号|技术参数|技术指标|性能|检验|检测|说明书"
@@ -1921,7 +1979,9 @@ def _qualification_clauses(text: str) -> list[tuple[str, str]]:
                     continue
                 if not any(keyword in clause for keyword in QUALIFICATION_KEYWORDS):
                     continue
-                if not QUALIFICATION_MODAL_RE.search(clause):
+                if QUALIFICATION_MODAL_RE.search(clause) is None:
+                    continue
+                if QUALIFICATION_NEGATIVE_RE.search(clause):
                     continue
                 if QUALIFICATION_NOISE_RE.search(clause):
                     continue
@@ -1996,6 +2056,19 @@ def _qualification_option_applies(clause: str, entity_kind: str) -> bool:
     return True
 
 
+def _clean_qualification_requirement(clause: str) -> str:
+    text = re.sub(r"[（(][^）)]*$", "", str(clause or "")).strip(" ，,；;、")
+    return re.sub(r"\s+", " ", text)[:300]
+
+
+def _is_qualification_fragment(clause: str) -> bool:
+    """P1-2：判断是否为上一条要求的补充片段（无主体、以「提供…」开头且很短）。"""
+    text = str(clause or "").strip()
+    if any(subject in text for subject in ("投标人", "供应商", "响应人", "申请人")):
+        return False
+    return len(text) <= 40 and bool(QUALIFICATION_FRAGMENT_RE.match(text))
+
+
 def find_qualification_gaps(workspace: Path, project_dir: Path, project: Mapping[str, Any], package_id: str) -> list[dict[str, Any]]:
     """F4 前资格/证书要求提示（P2-8 去噪）：只对 02/08/09 的资格硬项做比对，每包 ≤5 条 info。
 
@@ -2031,6 +2104,15 @@ def find_qualification_gaps(workspace: Path, project_dir: Path, project: Mapping
                 continue
             if any(term in cert_text for term in terms):
                 continue
+            requirement_text = _clean_qualification_requirement(clause)
+            if not requirement_text:
+                continue
+            if _is_qualification_fragment(clause) and gaps and gaps[-1].get("source") == source:
+                previous = str(gaps[-1].get("requirement") or "")
+                if requirement_text not in previous:
+                    gaps[-1]["requirement"] = (previous + "；" + requirement_text)[:300]
+                    gaps[-1]["missingTokens"] = [str(gaps[-1]["requirement"])[:QUALIFICATION_MAX_TOKEN_CHARS]]
+                continue
             key = clause[:80]
             if key in seen:
                 continue
@@ -2038,9 +2120,9 @@ def find_qualification_gaps(workspace: Path, project_dir: Path, project: Mapping
             gaps.append(
                 {
                     "packageId": package_id,
-                    "requirement": clause[:300],
+                    "requirement": requirement_text,
                     "source": source,
-                    "missingTokens": [clause[:QUALIFICATION_MAX_TOKEN_CHARS]],
+                    "missingTokens": terms[:3],
                     "severity": "info",
                     "blocking": False,
                     "note": "资格/证书要求提示（商务部分，供用户核对）；info 不阻断 F4/T3，技术方案不据此判定",
@@ -2371,7 +2453,8 @@ def requirements_summary(workspace: Path, project_dir: Path, *, package_id: str 
         "currentPlans": current_plans,
         "questions": questions,
         "autoMode": auto_mode,
-        "packageConfirmationRequired": True,
+        "packageConfirmationRequired": multi_package,
+        "packageCount": int(project.get("packageCount") or len(packages) or 1),
         "autoValues": auto_values,
         "autoFill": (
             {
@@ -2410,7 +2493,7 @@ def record_override(
     note: str = "",
 ) -> dict[str, Any]:
     """人工改写 package-meta 单字段：备份、valueSource=user、发 package.value_override 事件。"""
-    allowed = {"personnelPlan", "equipmentPlan", "expectedWordCount", "schedulePlan", "figureQuota", "exportStyleProfile"}
+    allowed = {"personnelPlan", "equipmentPlan", "expectedWordCount", "schedulePlan", "figureQuota", "exportStyleProfile", "packageName"}
     if field not in allowed:
         raise errors.BgError(errors.E_USAGE, f"不允许的 field：{field}", hint=f"可用：{sorted(allowed)}")
     state = state_lib.load_state(project_dir)
@@ -2440,9 +2523,18 @@ def record_override(
             parsed = dict(normalized)
     candidate = dict(meta)
     backup_path = _backup_meta(meta_path)
+    if field == "packageName":
+        parsed = str(value or "").strip()[:120]
+        if not parsed:
+            raise errors.BgError(errors.E_USAGE, "packageName 不能为空")
     candidate[field] = parsed
     value_source = dict(candidate.get("valueSource") or {})
-    value_source[field] = "user"
+    if field == "packageName":
+        extensions_updated = dict(candidate.get("extensions") or {})
+        extensions_updated["packageNameBasis"] = {"value": parsed, "source": "user"}
+        candidate["extensions"] = extensions_updated
+    else:
+        value_source[field] = "user"
     candidate["valueSource"] = value_source
     candidate["updatedAt"] = paths.iso_now()
     jsonio.write_json_atomic(meta_path, _slim_meta(candidate))
@@ -2559,6 +2651,13 @@ def update_answers(
             candidate["exportStyleProfile"] = style
             changed.append("exportStyleProfile")
     candidate["extensions"] = dict(base_slim.get("extensions") or {})
+    # P1-8：允许通过 answers 更正包名（写入 packageNameBasis 便于追溯）
+    if answers.get("packageName") and str(answers["packageName"]) != str(base_slim.get("packageName") or ""):
+        candidate["packageName"] = str(answers["packageName"])[:120]
+        extensions_updated = dict(candidate["extensions"])
+        extensions_updated["packageNameBasis"] = {"value": candidate["packageName"], "source": "user"}
+        candidate["extensions"] = extensions_updated
+        changed.append("packageName")
     if value_source != base_slim.get("valueSource"):
         candidate["valueSource"] = value_source
         if "valueSource" not in changed:

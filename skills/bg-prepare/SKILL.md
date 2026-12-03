@@ -15,7 +15,7 @@ description: BidGenie 撰写前准备（F4）。当项目处于 package_prepare 
 - `package-meta.json` 只存包级配置（7 项答案 + `valueSource` + 样式 + 时间戳），不复制提取内容。
 - 7 项 = 字数、人员、设备、工期、表格、示意图（Mermaid）、终端图参考值；导出样式不是提问项：`styleProfiles.tech` → 兼容 `styleProfile` → `official-tech`，写入 `exportStyleProfile`。
 - 工期语义分开：`schedulePlan.servicePeriod` = 合同履行期限/服务期；`schedulePlan.constructionPlan` = 施工/供货/交付工期；`startDate` / `deliveryDate` = 具体日期（`YYYY-MM-DD`，不编造）。auto 只在期限明确时填对应字段，映射来源记在 `autoFill.autoBasis.schedulePlan`；写作任务书不得把 `constructionPlan` 当服务期。
-- `qualificationGaps` / `qualificationGapsInfo` = 资格/证书要求提示（商务部分，供用户核对），`blocking=false`：按 02/08/09 资格硬项比对投标人资料，按「第N包 / 第1—3包 / 第4、5包」过滤当前包，跳过「不适用于本包 / 本包未要求」；每包 ≤5 条，`missingTokens` 为整条短语；不阻断 F4/T3，不据此判定技术方案、不要求补材料。
+- `qualificationGaps` / `qualificationGapsInfo` = 资格/证书要求提示（商务部分，供用户核对），`blocking=false`：按 02/08/09 资格硬项比对投标人资料，按「第N包 / 第1—3包 / 第4、5包」过滤当前包，跳过「不适用于本包 / 本包未要求」及否定句（未设置/无要求/不适用）；补充片段合并进上一条，`missingTokens` 为资格名词短语；不阻断 F4/T3，不据此判定技术方案、不要求补材料。
 
 ## 2. 推导公式（包级）
 
@@ -23,7 +23,7 @@ description: BidGenie 撰写前准备（F4）。当项目处于 package_prepare 
 |---|---|---|
 | 字数下限 | 从提取稿匹配「不少于 X 万字」「X 字（≥10000）」等，取最大值 `required` | — |
 | `expectedWordCount` | `required` 存在 → `max(required, defaultWordCountTier)`（来源 `extracted`）；不存在 → `defaultWordCountTier`（来源 `settings`）；用户指定 → `user` | `valueSource.expectedWordCount` |
-| 字数档 | `defaultWordCountTier` 缺省 50000，档位 50000 / 100000 / 150000；提问卡显示实际字数，不写死 5 万 | — |
+| 字数档 | `defaultWordCountTier` 以 user-settings 实际值为准（缺省 50000，工作区可能设 30000）；50000/100000/150000 只是面板参考档，非枚举限制；提问卡显示实际字数 | — |
 | 非档位字数 | `knownTier=false`、`custom=true`：汇报必须提示「自定义字数档，请确认篇幅预期」，不静默改写 | `extensions.assumptions` |
 | 图表配额 | 默认 `table 5 / mermaid 5 / terminal 5`，`network` 固定 0（联网配图已移除） | `figureQuota` |
 | 图表口径 | table/mermaid 是下限、上不封顶；terminal 是参考值（0 = 不生成，少规划不报错） | — |
@@ -31,11 +31,12 @@ description: BidGenie 撰写前准备（F4）。当项目处于 package_prepare 
 
 - 项目级口径（`project.json` 的 `isSubcontracted` / `packageCount` / `packagesToWrite`）由 F3 写入；F4 只读，不改。
 - 包级口径以 `package-meta.json` 为唯一来源；跨包不复制人员/设备/数量，避免串包。
+- `packageName`：多包时优先取 06「标段名称」（extracted），单包沿用项目名；可用 `answers.packageName` 或 `record-override --field packageName` 覆盖（来源记 `extensions.packageNameBasis`）。
 
 ## 3. 偏好与选包（只问一次）
 
 1. 读 `interactionMode`：已是 guided/auto → 一句确认后继续，不问「自动还是逐步」；缺失才问一次。
-2. 单包：`writingPackages=["package-1"]`，不提问。
+2. 单包：`writingPackages=["package-1"]`，不提问（脚本 `packageConfirmationRequired=false`）。
 3. 多包：只问「本项目分 {N} 包，您需要撰写哪些包的技术方案？」；选项每包一项（第1包/第2包…，可多选）；不支持多选就让用户输入「2、4」；禁止组合选项与二次询问。结论必须用 `bg_project.py select-packages --packages <…>` 落库（写 `writingPackages` / `packageSelection`）；即使答案已由任务书或前文给出也要落库，只改 `packagesToWrite` 不算选包。T3/T13 以 `writingPackages` 为准。
 
 ## 4. guided 逐包提问

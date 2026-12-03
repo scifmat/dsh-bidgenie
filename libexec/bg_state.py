@@ -400,12 +400,23 @@ def command_doctor(args: argparse.Namespace) -> dict[str, Any]:
     status = state_lib.status_summary(workspace, project_dir)
     state = state_lib.load_state(project_dir)
     project = state_lib.load_project(project_dir)
-    current_package = str(getattr(args, "package", None) or state.get("currentPackage") or (project.get("packagesToWrite") or ["package-1"])[0])
-    package_info = _doctor_package(project_dir, current_package)
+    stage = str(state.get("currentStage") or "")
+    explicit_package = str(getattr(args, "package", None) or "")
+    state_package = str(state.get("currentPackage") or "")
+    package_inferred = False
+    if explicit_package or state_package:
+        current_package = explicit_package or state_package
+    elif stage == "project_init":
+        # P2-2（VM 验收）：project_init 阶段 state.currentPackage 为 null，
+        # 不再回退成 package-1 让 Agent 误以为已切包
+        current_package = ""
+    else:
+        current_package = str((project.get("packagesToWrite") or [""])[0] or "")
+        package_inferred = bool(current_package)
+    package_info = _doctor_package(project_dir, current_package) if current_package else {}
     history = state.get("history") or []
     last_transition = state_lib.history_transitions(history)[-1] if state_lib.history_transitions(history) else None
     last_event = state_lib.history_events(history)[-1] if state_lib.history_events(history) else None
-    stage = str(state.get("currentStage") or "")
     script = "python -X utf8 <scriptsDir>/"
     recommended: list[str] = []
     if stage == "outline":
@@ -451,6 +462,7 @@ def command_doctor(args: argparse.Namespace) -> dict[str, Any]:
         "projectName": project.get("projectName"),
         "currentStage": stage,
         "currentPackage": current_package,
+        "currentPackageInferred": package_inferred,
         "revision": state.get("revision"),
         "allowedNext": status.get("allowedNext"),
         "lastTransition": last_transition,

@@ -54,11 +54,13 @@ RISK_LABELS: dict[str, str] = {
     "fallback_page": "回退页关键字段",
     "ambiguous_symbol": "复选框/符号不可辨",
     "table_structure": "跨页/合并单元格表格",
+    "table_loss": "PDF 表格可能漏识别",
 }
 RISK_CHECKPOINTS: dict[str, str] = {
     "fallback_page": "核对回退页的关键字段（项目编号/预算/分包/截止时间/工期等）是否与 PDF 原件一致",
     "ambiguous_symbol": "核对复选框/勾选符号对应的选项是否识别正确（是否响应/是否满足）",
     "table_structure": "核对跨页或合并单元格表格的行列、数量/金额是否完整",
+    "table_loss": "核对 PDF 采购清单/评分标准等表格是否齐全（按 pdfplumber 重建页或原文逐表比对）",
 }
 
 
@@ -106,6 +108,32 @@ def _manifest_fallback_risks(project_dir: Path) -> list[dict[str, Any]]:
                 "excerpt": _excerpt(note or f"第 {page_list} 页关键数据来自回退文本，表格/版式结构可能丢失"),
             }
         )
+    return risks
+
+
+def _manifest_table_loss_risks(project_dir: Path) -> list[dict[str, Any]]:
+    """P1-7（VM 验收）：PDF 表格抽样估算「可能漏识别」时，进入 F3 用户核对风险。
+
+    转换阶段只在 manifest 里写 warning；旧实现不进入 fallbackReview，提取稿可能直接漏表
+    通过 T2。这里把 ``tables_maybe_lost*`` warning 转成 table_loss 风险，由 F3 汇总确认。
+    """
+    risks: list[dict[str, Any]] = []
+    for entry in _manifest_entries(project_dir):
+        for warning in entry.get("warnings") or []:
+            text = str(warning)
+            if not text.startswith(("tables_maybe_lost:", "tables_maybe_lost_estimated:")):
+                continue
+            risks.append(
+                {
+                    "code": "table_loss",
+                    "origin": ORIGIN_MANIFEST,
+                    "source": MANIFEST_REL,
+                    "pages": [],
+                    "fields": [],
+                    "excerpt": _excerpt(text),
+                }
+            )
+            break
     return risks
 
 
@@ -159,7 +187,7 @@ def detect_fallback_review_risks(project_dir: str | Path) -> list[dict[str, Any]
     """
     root = Path(project_dir)
     grouped: dict[str, dict[str, Any]] = {}
-    for risk in [*_manifest_fallback_risks(root), *_extraction_line_risks(root)]:
+    for risk in [*_manifest_fallback_risks(root), *_manifest_table_loss_risks(root), *_extraction_line_risks(root)]:
         code = str(risk.get("code") or "")
         if not code:
             continue

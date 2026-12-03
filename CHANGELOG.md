@@ -2,6 +2,28 @@
 
 本文件记录 `dsh-bidgenie` 每个对外发布版本的变更。版本号规则见开发工作区 `docs/BidGenie-版本号与发布计划-20261128.md`；历史以 git tag + 本文件为准。
 
+## [0.1.0-alpha.11] - 2026-12-03
+
+新 VM 第三轮验收（单包 docx 全链路 + 多包 PDF 前半程）问题修复：转换保真、大纲骨架质量与字数分配。
+
+### Fixed
+
+- **docx 勾选状态不再不可见**：Wingdings 私有区字符（`w:t` 中的 `U+F0FE`/`U+F0A8`，此前只处理 `w:sym`）映射为 ☑/□；manifest 新增 `puaSymbolsMapped`、warning `pua_symbols_mapped`，`reviewHints` 提示核对勾选；顺带修 `_cell_text` 重复调用导致的符号/合并计数翻倍。
+- **init-draft 同基名父级不再重复**：`项目需求分析及理解（运行维护方案）` 与 `…（服务实施计划和服务保障方案）` 合并为一个一级章节，子项与 `criterionRefs` 并入；`rewriteHints` 改为 `mergedParentTitles` / `duplicateLeafTitleIds`。
+- **末级标题去掉评分尾串**：清除「每项得 N 分 / 符合项目要求 / 未提供不得分 / 等内容」等评分描述及「需提供/包括」前缀，标题与文件名更干净。
+- **字数分配按比例且同权一致**：floor 抬升产生的超额不再整段从首章扣减；改为比例水位法调 Σ，再按 `scoreWeight` 组统一取整、按整组分配尾差（同权差 ≤100，高权不低于低权）。
+- **合并单元格不再重复评分句**：docx 表格改为遍历 `w:tr`/`w:tc`（python-docx `row.cells` 会把纵向合并起始格文本重复给延续格）；`reviewHints` 列出受影响的表号。
+- **PDF 缺表估计进入 F3 风险**：`tables_maybe_lost_estimated` 转为 `fallbackReview` 风险 `table_loss`，需用户确认采购清单/评分标准表格完整性后再 T2；转换 reviewHints 给出“估计 N 张/已识别 M 张”。
+- **资格提示去噪**：过滤「未设置/无要求/不适用」否定句；「并提供…扫描件」合并进上一条；`missingTokens` 改为资格名词短语。
+- **多包 `packageName` 取 06 标段名称**（如「…项目 1 包」），单包沿用项目名；支持 `answers.packageName` / `record-override --field packageName` 覆盖（来源记 `extensions.packageNameBasis`）。
+- **单包不再要求确认包**：`packageConfirmationRequired` 仅多包为 true，并补 `packageCount`。
+- **流程与体验**：`bg-init` 补 T1 后 `bg_run_manifest.py --start`；字数档口径改为以 user-settings 实际值为准（5/10/15 万只是参考档）；`bg_workspace init` 已初始化时只记 `repaired`；`doctor` 在 `project_init` 不再伪造 `currentPackage`；init-draft 图表均匀铺到全部末级；05 模板补「章节必须保留、无要求写未提及」。
+
+### Tests
+
+- 开发 35/35 测试、22/22 脚本自检、`compileall`、`node --check`、13 技能 1049 行、env-check 8/8+7/7 全绿。
+- 用 VM 报告复制的真实数据回归：场景 A 一级 8→7、末级标题无评分尾串、3.0 组字数差 ≤100、Wingdings 13 个全映射；场景 B packageName 取「…项目 1 包」、资格提示 3→1、风险含 `table_loss`。
+
 ## [0.1.0-alpha.10] - 2026-12-01
 
 环境修复在慢速/受限网络下仍可能失败：补超时处理、源顺序与预算，修 alpha.9 暴露的问题。
