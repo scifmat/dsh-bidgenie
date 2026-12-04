@@ -555,6 +555,331 @@ def _table_to_markdown(
     return "\n".join(lines) + "\n", warnings
 
 
+# ---------------------------------------------------------------------------
+# 评审表重建（A8，2026-12-04 VM 验收）
+# ---------------------------------------------------------------------------
+_EVAL_HEADER_TOKENS = ("评审项目", "评审分项", "分值", "子项目", "因素")
+_EVAL_SENTENCE_END = tuple("。！？）】」』\"'")
+
+
+def _compact_text(value: Any) -> str:
+    return re.sub(r"\s+", "", str(value or ""))
+
+
+def _clean_cell_fragment(value: Any) -> str:
+    """清掉版式表单元格里的换行/多余空格（中文之间的空格多为折行残留）。"""
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    return re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", text)
+
+
+def _is_eval_criteria_table(table: Any) -> bool:
+    """判断是否为「评审项目/评审分项/分值/子项目及分值/因素来源」版式表。"""
+    from docx.oxml.ns import qn
+
+    first = table._tbl.find(qn("w:tr"))
+    if first is None:
+        return False
+    texts = ["".join(node.text or "" for node in tc.iter(qn("w:t"))) for tc in first.findall(qn("w:tc"))]
+    compact = _compact_text("".join(texts))
+    return all(token in compact for token in _EVAL_HEADER_TOKENS)
+
+
+def _eval_table_rows(table: Any, textbox_sink: Any, stats: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """按 w:tr/w:tc 取评审表物理行：保留每格文本与 vMerge 状态（用于识别逻辑记录）。"""
+    from docx.oxml.ns import qn
+    from docx.table import _Cell
+
+    rows: list[dict[str, Any]] = []
+    for tr in table._tbl.findall(qn("w:tr")):
+        cells: list[str] = []
+        merges: list[str | None] = []
+        for tc in tr.findall(qn("w:tc")):
+            tc_pr = tc.find(qn("w:tcPr"))
+            grid_span = 1
+            v_merge: str | None = None
+            if tc_pr is not None:
+                grid_span_element = tc_pr.find(qn("w:gridSpan"))
+                if grid_span_element is not None:
+                    grid_span = int(grid_span_element.get(qn("w:val")) or 1)
+                v_merge_element = tc_pr.find(qn("w:vMerge"))
+                if v_merge_element is not None:
+                    v_merge = v_merge_element.get(qn("w:val")) or "continue"
+            text = _cell_text(_Cell(tc, table), textbox_sink, stats)
+            if v_merge == "continue":
+                text = ""
+            cells.append(text)
+            merges.append(v_merge)
+            if grid_span > 1:
+                cells.extend([""] * (grid_span - 1))
+                merges.extend([None] * (grid_span - 1))
+        rows.append({"cells": cells, "merges": merges})
+    return rows
+
+
+def _rebuild_eval_criteria_table(
+    tables: list[Any],
+    *,
+    textbox_sink: Any,
+    stats: dict[str, Any] | None,
+    table_number: int,
+) -> tuple[str, list[str], dict[str, Any]] | None:
+    """把被 Word 拆成多张的评审版式表重建为「一评分因素一行」的单表。
+
+    原 docx 是 PDF 版式表：一张逻辑表被拆成多张（表头重复）、每个评分因素的文字被拆到
+    多个物理行、分值/因素来源分散在其中一行。这里按「描述句是否续行 + 是否新评分锚点」
+    合并物理行，并合并连续拆表；不改变原文文字，只在无法可靠还原的「评审项目」列留空。
+    """
+    physical: list[dict[str, Any]] = []
+    header: list[str] | None = None
+    for table_index, table in enumerate(tables):
+        rows = _eval_table_rows(table, textbox_sink, stats)
+        if not rows:
+            continue
+        if header is None:
+            header = [_compact_text(cell) for cell in rows[0]["cells"]]
+            rows = rows[1:]
+        else:
+            rows = [row for row in rows if [_compact_text(cell) for cell in row["cells"]] != header]
+        for row in rows:
+            row["source_table"] = table_index
+        physical.extend(rows)
+    if not physical or not header:
+        return None
+    width = max(len(header), max(len(row["cells"]) for row in physical))
+    header = header + [""] * (width - len(header))
+    for row in physical:
+        padding = width - len(row["cells"])
+        if padding > 0:
+            row["cells"].extend([""] * padding)
+            row["merges"].extend([None] * padding)
+
+    def find(token: str) -> int | None:
+        return next((index for index, cell in enumerate(header) if token in cell), None)
+
+    project_idx = find("评审项目") or 0
+    item_idx = find("评审分项")
+    score_idx = find("分值")
+    source_idx = find("因素")
+    key_cols = {index for index in (project_idx, item_idx, score_idx, source_idx) if index is not None}
+    desc_candidates = [index for index in range(width) if index not in key_cols]
+    if item_idx is None or score_idx is None or not desc_candidates:
+        return None
+    desc_idx = max(desc_candidates, key=lambda index: sum(len(row["cells"][index]) for row in physical))
+
+    def cell(row: dict[str, Any], index: int | None) -> str:
+        return str(row["cells"][index]) if index is not None and index < len(row["cells"]) else ""
+
+    for row_index, row in enumerate(physical):
+        row["_idx"] = row_index
+
+    # 分项标签常被竖排拆成多行（如「项目需 / 求分析 / 及理解」）：按连续非空片段还原整段，
+    # 再赋给与该片段有交集的逻辑记录，避免记录只拿到半截标签。
+    item_run_text = [""] * len(physical)
+    run_index = 0
+    while run_index < len(physical):
+        if not _compact_text(cell(physical[run_index], item_idx)):
+            run_index += 1
+            continue
+        end = run_index
+        fragments: list[str] = []
+        while end < len(physical) and _compact_text(cell(physical[end], item_idx)):
+            fragments.append(_clean_cell_fragment(cell(physical[end], item_idx)))
+            end += 1
+        run_text = _join_lines(fragments)
+        for position in range(run_index, end):
+            item_run_text[position] = run_text
+        run_index = end
+
+    def is_anchor(row: dict[str, Any]) -> bool:
+        if source_idx is not None and _compact_text(cell(row, source_idx)):
+            return True
+        score = _compact_text(cell(row, score_idx))
+        return bool(
+            re.fullmatch(r"\d+(?:\.\d+)?", score)
+            and (cell(row, item_idx).strip() or cell(row, desc_idx).strip())
+        )
+
+    def is_total(row: dict[str, Any]) -> bool:
+        return "合计" in _compact_text(cell(row, project_idx)) or "合计" in _compact_text(cell(row, item_idx))
+
+    records: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    previous_desc = ""
+    total_rows: list[dict[str, Any]] = []
+    for row in physical:
+        desc = cell(row, desc_idx).strip()
+        if is_total(row):
+            total_rows.append(row)
+            current = None
+            previous_desc = ""
+            continue
+        start = current is None
+        if not start and current is not None:
+            vmerge = row["merges"][desc_idx] if desc_idx < len(row["merges"]) else None
+            if vmerge == "restart":
+                start = True
+            elif not desc:
+                start = False
+            elif not previous_desc:
+                start = True
+            elif previous_desc.endswith(_EVAL_SENTENCE_END):
+                start = True
+            elif is_anchor(row) and current.get("anchor"):
+                start = True
+        if start:
+            current = {"rows": [], "anchor": False}
+            records.append(current)
+        assert current is not None
+        current["rows"].append(row)
+        if is_anchor(row):
+            current["anchor"] = True
+        if desc:
+            previous_desc = desc
+
+    def join_parts(parts: list[str]) -> str:
+        cleaned = [_clean_cell_fragment(part) for part in parts if part and part.strip()]
+        return _join_lines(cleaned) if cleaned else ""
+
+    # 没有评分锚点的尾记录（如培训方案最后一句“培训方案内容完整的每项得 1.5 分…”）
+    # 并入上一条记录，避免生成没有分项/分值的孤立行。
+    compact_records: list[dict[str, Any]] = []
+    for record in records:
+        if compact_records and not record.get("anchor"):
+            compact_records[-1]["rows"].extend(record["rows"])
+        else:
+            compact_records.append(record)
+    records = compact_records
+
+    def format_number(value: float) -> str:
+        return str(int(round(value))) if abs(value - round(value)) < 1e-9 else f"{value:g}"
+
+    built: list[dict[str, Any]] = []
+    for record in records:
+        rows = record["rows"]
+        item = join_parts([cell(row, item_idx) for row in rows])
+        # 竖排分项标签：若记录覆盖某个完整标签片段，用完整标签（两个同基名评审因素都能拿到全名）
+        for row in rows:
+            candidate = item_run_text[int(row.get("_idx") or 0)]
+            if candidate:
+                item = candidate
+                break
+        project = join_parts([cell(row, project_idx) for row in rows])
+        desc = join_parts([cell(row, desc_idx) for row in rows])
+        scores: list[float] = []
+        for row in rows:
+            raw = _compact_text(cell(row, score_idx))
+            if re.fullmatch(r"\d+(?:\.\d+)?", raw):
+                scores.append(float(raw))
+        source = "".join(cell(row, source_idx).strip() for row in rows if source_idx is not None)
+        source = re.sub(r"\s+", "", source)
+        if source.endswith("."):
+            source = source[:-1]
+        if not (item or desc or project or scores):
+            continue
+        built.append(
+            {
+                "project": project,
+                "item": item,
+                "desc": desc,
+                "scores": scores,
+                "source": source,
+                "source_table": int(record["rows"][0].get("source_table") or 0),
+            }
+        )
+
+    # 5.1/5.2 这类同一分项的子项：前一条无分项、后一条有分项且来源同前缀 → 并为一行
+    merged: list[dict[str, Any]] = []
+    for entry in built:
+        if merged:
+            previous = merged[-1]
+            same_prefix = bool(
+                previous["source"]
+                and entry["source"]
+                and "." in previous["source"]
+                and "." in entry["source"]
+                and previous["source"].split(".")[0] == entry["source"].split(".")[0]
+            )
+            if same_prefix and not previous["item"] and entry["item"]:
+                previous["desc"] = join_parts([previous["desc"], entry["desc"]])
+                previous["scores"].extend(entry["scores"])
+                previous["source"] = f"{previous['source']}；{entry['source']}"
+                previous["item"] = entry["item"]
+                if not previous["project"]:
+                    previous["project"] = entry["project"]
+                continue
+        merged.append(entry)
+    built = merged
+
+    # 评审项目（价格/商务/技术）按源表聚合还原：原表该列是竖排大字，片段分散；
+    # 单标签表整表套用；双标签表按首个标签关键字匹配（价格评议→价格部分），其余归后一标签；
+    # 无标签的续表沿用上一段标签（技术部分延续到应急/培训）。
+    table_labels: dict[int, list[str]] = {}
+    for table_index in range(len(tables)):
+        fragments = [
+            _clean_cell_fragment(cell(row, project_idx))
+            for row in physical
+            if int(row.get("source_table") or 0) == table_index and cell(row, project_idx).strip()
+        ]
+        aggregate = _join_lines(fragments) if fragments else ""
+        aggregate = re.sub(r"\s*（\s*", "（", aggregate)
+        aggregate = re.sub(r"\s*）", "）", aggregate)
+        aggregate = re.sub(r"\s*部分\s*", "部分", aggregate)
+        aggregate = re.sub(r"(?<=\d)\s+(?=\d)", "", aggregate)
+        table_labels[table_index] = (
+            re.findall(r"[\u4e00-\u9fff]{2,10}部分（[^）]{1,12}）", aggregate) if aggregate else []
+        )
+    carry_label = ""
+    for entry in built:
+        labels = table_labels.get(entry["source_table"]) or []
+        if len(labels) == 1:
+            entry["project"] = labels[0]
+        elif len(labels) >= 2:
+            keyword = labels[0].split("部分")[0]
+            entry["project"] = labels[0] if keyword and keyword in entry["item"] else labels[-1]
+        elif carry_label:
+            entry["project"] = carry_label
+        else:
+            entry["project"] = ""
+        if entry["project"]:
+            carry_label = entry["project"]
+
+    def escape(value: str) -> str:
+        return str(value).replace("|", "\\|")
+
+    # 守卫：没有可识别的评分行（分项/描述/分值全空）时回退普通表输出，避免输出空壳表
+    if not built or not any(entry["scores"] for entry in built):
+        return None
+
+    header_cells = [_compact_text(cell) for cell in header]
+    lines = ["| " + " | ".join(header_cells) + " |", "| " + " | ".join(["---"] * width) + " |"]
+    for entry in built:
+        values = [""] * width
+        values[project_idx] = entry["project"]
+        values[item_idx] = entry["item"]
+        values[score_idx] = format_number(sum(entry["scores"])) if entry["scores"] else ""
+        values[desc_idx] = entry["desc"]
+        if source_idx is not None:
+            values[source_idx] = entry["source"]
+        lines.append("| " + " | ".join(escape(value) for value in values) + " |")
+    for row in total_rows:
+        values = [""] * width
+        values[project_idx] = _compact_text(cell(row, project_idx)) or _compact_text(cell(row, item_idx)) or "合计"
+        numbers = [
+            _compact_text(cell(row, index))
+            for index in range(width)
+            if re.fullmatch(r"\d+(?:\s+\d+)*", _compact_text(cell(row, index)))
+        ]
+        if numbers:
+            values[score_idx] = numbers[-1]
+        lines.append("| " + " | ".join(escape(value) for value in values) + " |")
+
+    warnings = [
+        f"eval_table_rebuilt:tables={len(tables)},physicalRows={len(physical)},logicalRows={len(built)}"
+    ]
+    info = {"tables": len(tables), "physicalRows": len(physical), "logicalRows": len(built)}
+    return "\n".join(lines) + "\n", warnings, info
+
+
 class _NumberingResolver:
     """解析 docx numbering.xml，提供有序/无序列表标记（PRD F3.2 Step 3：不能全输出 1.）。"""
 
@@ -725,12 +1050,51 @@ def _docx_to_markdown(path: Path, project_dir: Path) -> dict[str, Any]:
         lines.append(text)
         lines.append("")
 
+    pending_eval_tables: list[Any] = []
+    eval_infos: list[dict[str, Any]] = []
+
+    def flush_eval_tables() -> None:
+        """把连续的评审版式表合并重建后输出（A8）。"""
+        nonlocal tables
+        if not pending_eval_tables:
+            return
+        pending = list(pending_eval_tables)
+        pending_eval_tables.clear()
+        next_table_number = int(stats.get("tableSeq") or 0) + 1
+        rebuilt = _rebuild_eval_criteria_table(
+            pending,
+            textbox_sink=collect_textboxes,
+            stats=stats,
+            table_number=next_table_number,
+        )
+        if rebuilt is None:
+            for table in pending:
+                table_md, table_warnings = _table_to_markdown(table, textbox_sink=collect_textboxes, stats=stats)
+                warnings.extend(table_warnings)
+                if table_md:
+                    lines.append(table_md.rstrip("\n"))
+                    lines.append("")
+                    tables += 1
+            return
+        markdown, rebuilt_warnings, info = rebuilt
+        stats["tableSeq"] = next_table_number
+        warnings.extend(rebuilt_warnings)
+        if markdown:
+            lines.append(markdown.rstrip("\n"))
+            lines.append("")
+            tables += 1
+            eval_infos.append(info)
+            stats["evalTablesMerged"] = int(stats.get("evalTablesMerged") or 0) + int(info["tables"])
+            stats["evalRowsCoalesced"] = int(stats.get("evalRowsCoalesced") or 0) + int(info["physicalRows"])
+
     for item in document.iter_inner_content():
         class_name = type(item).__name__
         if class_name == "Paragraph":
             box_texts = collect_textboxes(item._p)
             style_name = item.style.name if item.style is not None else ""
             text = _inline_text(item, stats=stats)
+            if pending_eval_tables and (text.strip() or box_texts):
+                flush_eval_tables()
             level = _heading_level(style_name)
             if level and text:
                 append_block("#" * level + " " + text)
@@ -756,12 +1120,18 @@ def _docx_to_markdown(path: Path, project_dir: Path) -> dict[str, Any]:
             if not text and caption_hit:
                 warnings.append("empty_caption_paragraph")
         elif class_name == "Table":
+            if _is_eval_criteria_table(item):
+                pending_eval_tables.append(item)
+                continue
+            flush_eval_tables()
             table_md, table_warnings = _table_to_markdown(item, textbox_sink=collect_textboxes, stats=stats)
             warnings.extend(table_warnings)
             if table_md:
                 lines.append(table_md.rstrip("\n"))
                 lines.append("")
                 tables += 1
+
+    flush_eval_tables()
 
     # 未在段落中定位到的图片（页眉页脚/浮动图形）统一追加引用，避免丢失
     if image_mapping and images == 0:
@@ -853,6 +1223,14 @@ def _docx_to_markdown(path: Path, project_dir: Path) -> dict[str, Any]:
         review_hints.append(f"{unsupported_shapes} 个形状非图片/文本框，未提取，原文内容需人工核对")
     if embedded_objects:
         review_hints.append(f"{embedded_objects} 个嵌入对象未提取，需人工确认是否含关键内容")
+    if eval_infos:
+        merged_tables = sum(int(info["tables"]) for info in eval_infos)
+        physical_rows = sum(int(info["physicalRows"]) for info in eval_infos)
+        logical_rows = sum(int(info["logicalRows"]) for info in eval_infos)
+        review_hints.append(
+            f"评审表已重建为单表（合并 {merged_tables} 张拆表，{physical_rows} 行→{logical_rows} 行）；"
+            "评审项目列在原 docx 中为版式拆分，可能为空，请按原文核对"
+        )
     return {
         "markdown": markdown,
         "warnings": sorted(set(warnings)),
@@ -868,6 +1246,8 @@ def _docx_to_markdown(path: Path, project_dir: Path) -> dict[str, Any]:
         "puaSymbolsMapped": int(stats.get("puaSymbolsMapped") or 0),
         "puaSymbolsUnmapped": int(stats.get("puaSymbolsUnmapped") or 0),
         "mergedCellsFlattened": stats["mergedCellsFlattened"],
+        "evalTablesMerged": int(stats.get("evalTablesMerged") or 0),
+        "evalRowsCoalesced": int(stats.get("evalRowsCoalesced") or 0),
         "unsupportedShapes": unsupported_shapes,
         "shapesDetected": shapes_detected,
         "embeddedObjects": embedded_objects,
@@ -2099,6 +2479,8 @@ def convert_files(
                 "checkboxesPreserved": int(existing.get("checkboxesPreserved") or 0) if existing else 0,
                 "puaSymbolsMapped": int(existing.get("puaSymbolsMapped") or 0) if existing else 0,
                 "puaSymbolsUnmapped": int(existing.get("puaSymbolsUnmapped") or 0) if existing else 0,
+                "evalTablesMerged": int(existing.get("evalTablesMerged") or 0) if existing else 0,
+                "evalRowsCoalesced": int(existing.get("evalRowsCoalesced") or 0) if existing else 0,
                 "mergedCellsFlattened": int(existing.get("mergedCellsFlattened") or 0) if existing else 0,
                 "unsupportedShapes": int(existing.get("unsupportedShapes") or 0) if existing else 0,
                 "warnings": list(existing.get("warnings") or []) if existing else [],
@@ -2228,6 +2610,8 @@ def convert_files(
                     "checkboxesPreserved": int(outcome.get("checkboxesPreserved") or 0),
                     "puaSymbolsMapped": int(outcome.get("puaSymbolsMapped") or 0),
                     "puaSymbolsUnmapped": int(outcome.get("puaSymbolsUnmapped") or 0),
+                    "evalTablesMerged": int(outcome.get("evalTablesMerged") or 0),
+                    "evalRowsCoalesced": int(outcome.get("evalRowsCoalesced") or 0),
                     "mergedCellsFlattened": int(outcome.get("mergedCellsFlattened") or 0),
                     "unsupportedShapes": int(outcome.get("unsupportedShapes") or 0),
                     "warnings": warnings,
@@ -2530,6 +2914,25 @@ def _build_test_docx(target: Path, *, variant: str = "first") -> None:
     for index, text in enumerate(["横向合并", "被合并", "值"]):
         merged.cell(1, index).text = text
     merged.cell(0, 0).merge(merged.cell(0, 1))
+    # A8 fixture：评审版式表（同表头拆成两张、竖排分项标签、逻辑行拆成多行）
+    eval_header = ["评审项目", "评审分项", "分值", "子项目及分值", "因素来源"]
+    eval_rows_1 = [
+        eval_header,
+        ["价格部分（15 分）", "价格评议", "15", "报价分采用低价优先法计算。", ""],
+        ["", "业绩", "10", "供应商近五年具有类似项目业绩，每提供一个得 5 分。", "1"],
+    ]
+    eval_rows_2 = [
+        eval_header,
+        ["", "项目需", "", "供应商针对本项目重点难点进行分析，", ""],
+        ["", "求分析", "9", "满足采购需求但不限于：①运行维护方案", "35.1"],
+        ["", "及理解", "", "供应商须提供服务实施计划，", ""],
+        ["", "", "9", "①服务实施计划②运维方案", "35.2"],
+    ]
+    for eval_rows in (eval_rows_1, eval_rows_2):
+        eval_table = document.add_table(rows=len(eval_rows), cols=5)
+        for row_index, texts in enumerate(eval_rows):
+            for col_index, text in enumerate(texts):
+                eval_table.cell(row_index, col_index).text = text
     unsupported_shape = (
         f'<w:p xmlns:w="{w_ns}"><w:r><w:pict><w:shape id="shape1"/></w:pict></w:r></w:p>'
     )
@@ -2611,6 +3014,15 @@ def run_selftest() -> dict[str, Any]:
             if expected not in content:
                 raise AssertionError(f"docx markdown 缺少：{expected!r}")
         checks.append("docx_markdown")
+        # A8：拆表合并 + 竖排分项标签还原 + 物理行合并为逻辑行
+        if content.count("| 评审项目 | 评审分项 | 分值 | 子项目及分值 | 因素来源 |") != 1:
+            raise AssertionError("评审表未合并为单表")
+        for expected in ("项目需求分析及理解", "35.1", "35.2", "价格评议"):
+            if expected not in content:
+                raise AssertionError(f"评审表重建缺少：{expected!r}")
+        if content.count("项目需求分析及理解") < 2:
+            raise AssertionError("竖排分项标签未还原到两条记录")
+        checks.append("eval_table_rebuilt")
         checks.append("checkbox_symbol_fidelity")
         if pdf_available:
             pdf_md = project_dir / "sources" / "converted" / "示例文件.md"
@@ -2643,6 +3055,8 @@ def run_selftest() -> dict[str, Any]:
             raise AssertionError(f"manifest 缺少符号/复选框 warning：{warnings_text}")
         if "pua_symbols_mapped:" not in warnings_text:
             raise AssertionError(f"manifest 缺少 Wingdings 私有区符号 warning：{warnings_text}")
+        if int(docx_entry.get("evalTablesMerged") or 0) < 2 or "eval_table_rebuilt:" not in warnings_text:
+            raise AssertionError(f"manifest 缺少评审表重建标记：{docx_entry}")
         if "merged_cells_flattened:" not in warnings_text or "unsupported_shape:" not in warnings_text:
             raise AssertionError(f"manifest 缺少合并单元格/形状 warning：{warnings_text}")
         checks.append("fidelity_markers")

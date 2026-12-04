@@ -2042,6 +2042,33 @@ def run_selftest() -> dict[str, Any]:
         if min(mixed_targets[:6]) < max(mixed_targets[6:]):
             raise AssertionError(f"P0-4 高权重章节低于低权重章节：{mixed_targets}")
         checks.append("allocate_words_grouped")
+        # A4 回归（2026-12-04 VM 验收）：真实分布 6×3.0 + 14×2.0 + 3×1.0 + 4×1.5、总字数 30000，
+        # 同权组极差必须 ≤100，且第一章（全为 3.0 组）均值不低于同权组均值；防止后续调整分配公式时越界。
+        a4_leaves = (
+            [{"scoreWeight": 3.0} for _ in range(6)]
+            + [{"scoreWeight": 2.0} for _ in range(14)]
+            + [{"scoreWeight": 1.0} for _ in range(3)]
+            + [{"scoreWeight": 1.5} for _ in range(4)]
+        )
+        a4_targets = _allocate_words(a4_leaves, 30000, max_word_total=30000)["targets"]
+        if sum(a4_targets) != 30000:
+            raise AssertionError(f"A4 字数合计不正确：{sum(a4_targets)}")
+        a4_groups: dict[float, list[int]] = {}
+        for leaf, target in zip(a4_leaves, a4_targets):
+            a4_groups.setdefault(float(leaf["scoreWeight"]), []).append(int(target))
+        for weight, values in a4_groups.items():
+            if max(values) - min(values) > 100:
+                raise AssertionError(f"A4 同权组极差 >100：weight={weight} values={values}")
+        first_chapter = a4_groups[3.0]
+        group_mean = sum(first_chapter) / len(first_chapter)
+        chapter_mean = sum(a4_targets[:6]) / 6
+        if chapter_mean < group_mean - 1e-9:
+            raise AssertionError(f"A4 第一章均值低于同权组均值：{chapter_mean} < {group_mean}")
+        ordered_weights = sorted(a4_groups, reverse=True)
+        for higher, lower in zip(ordered_weights, ordered_weights[1:]):
+            if min(a4_groups[higher]) < max(a4_groups[lower]):
+                raise AssertionError(f"A4 高权重组低于低权重组：{higher}->{lower} {a4_groups}")
+        checks.append("allocate_words_a4_regression")
         return {"ok": True, "selftest": {"script": "bg_outline_apply.py", "checks": checks}}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
