@@ -31,7 +31,7 @@ description: BidGenie 撰写前准备（F4）。当项目处于 package_prepare 
 
 - 项目级口径（`project.json` 的 `isSubcontracted` / `packageCount` / `packagesToWrite`）由 F3 写入；F4 只读，不改。
 - 包级口径以 `package-meta.json` 为唯一来源；跨包不复制人员/设备/数量，避免串包。
-- `packageName`：多包时优先取 06「标段名称」（extracted），单包沿用项目名；可用 `answers.packageName` 或 `record-override --field packageName` 覆盖（来源记 `extensions.packageNameBasis`）。
+- `packageName`：多包时优先取 06「标段名称/包段名称/采购包名称/包名称」（冒号或表格写法均可，extracted），单包沿用项目名；匹配不到时 `packageNameBasis.source=default` 且返回 `packageNameWarning`，需在 06 补标签或用 `answers.packageName` 覆盖。可用 `answers.packageName` 或 `record-override --field packageName` 覆盖（来源记 `extensions.packageNameBasis`）。
 
 ## 3. 偏好与选包（只问一次）
 

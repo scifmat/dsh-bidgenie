@@ -412,6 +412,32 @@ def unlock_project(
     }
 
 
+def _lock_state(
+    *,
+    locks: Mapping[str, Any],
+    target: str,
+    lock_marker_exists: bool,
+    frozen_exists: bool,
+) -> dict[str, Any]:
+    """解析当前包锁定状态（P2-2：T13 后前包锁定信息保留在 previousLock）。"""
+    draft_locked = bool(locks.get("draftLocked"))
+    previous = locks.get("previousLock") if isinstance(locks.get("previousLock"), Mapping) else {}
+    previous_matches = bool(previous) and str(previous.get("package") or "") == target
+    previous_locked = previous_matches and lock_marker_exists and frozen_exists
+    if draft_locked:
+        locked_by = "draftLocked"
+    elif previous_locked:
+        locked_by = "previousLock"
+    else:
+        locked_by = ""
+    return {
+        "locked": draft_locked or previous_locked,
+        "lockedBy": locked_by,
+        "previousLock": dict(previous) if previous else None,
+        "previousLockMatches": previous_matches,
+    }
+
+
 def status_project(*, workspace: Path, project_dir: Path, package_id: str | None) -> dict[str, Any]:
     workspace_path, project_dir_path, target, package_dir, package_meta, state, project_doc = outline_validate.resolve_package_context(
         workspace, project_dir, package_id
@@ -430,6 +456,14 @@ def status_project(*, workspace: Path, project_dir: Path, package_id: str | None
             verification = verify_manifest(package_dir)
         except errors.BgError:
             verification = {"ok": False, "findings": [{"error": "manifest_invalid"}]}
+    lock_marker_exists = (package_dir / LOCK_MARKER).is_file()
+    frozen_exists = manifest_path.is_file()
+    lock_state = _lock_state(
+        locks=locks,
+        target=target,
+        lock_marker_exists=lock_marker_exists,
+        frozen_exists=frozen_exists,
+    )
     return {
         "ok": True,
         "command": "finalize_status",
@@ -437,12 +471,15 @@ def status_project(*, workspace: Path, project_dir: Path, package_id: str | None
         "packageId": target,
         "currentStage": state.get("currentStage"),
         "currentScope": state.get("currentScope"),
-        "locked": bool(locks.get("draftLocked")),
+        "locked": bool(lock_state["locked"]),
+        "lockedBy": lock_state["lockedBy"],
         "lockedAt": locks.get("lockedAt"),
         "lockReason": locks.get("lockReason") or "",
         "lockMarker": LOCK_MARKER,
-        "lockMarkerExists": (package_dir / LOCK_MARKER).is_file(),
-        "frozenExists": manifest_path.is_file(),
+        "lockMarkerExists": lock_marker_exists,
+        "frozenExists": frozen_exists,
+        "previousLock": lock_state["previousLock"],
+        "previousLockMatches": lock_state["previousLockMatches"],
         "fileCount": manifest.get("fileCount"),
         "rootHash": manifest.get("rootHash"),
         "verifyOk": bool(verification.get("ok")),
@@ -482,6 +519,25 @@ def run_selftest() -> dict[str, Any]:
         if verify_manifest(package_dir)["ok"]:
             raise AssertionError("篡改未被发现")
         checks.append("verify_tamper")
+        # P2-2：T13 后前包锁定在 previousLock，status 对前包应报 locked=true/lockedBy=previousLock
+        prev = {"package": "package-1", "rootHash": "abc", "lockedAt": "2026-12-05T14:36:25+08:00"}
+        prev_state = _lock_state(
+            locks={"draftLocked": False, "previousLock": prev},
+            target="package-1",
+            lock_marker_exists=True,
+            frozen_exists=True,
+        )
+        if not prev_state["locked"] or prev_state["lockedBy"] != "previousLock" or not prev_state["previousLockMatches"]:
+            raise AssertionError(f"previousLock 未识别为已锁定：{prev_state}")
+        cur_state = _lock_state(
+            locks={"draftLocked": False, "previousLock": prev},
+            target="package-2",
+            lock_marker_exists=False,
+            frozen_exists=False,
+        )
+        if cur_state["locked"] or cur_state["lockedBy"]:
+            raise AssertionError(f"下一包不应继承前包锁定：{cur_state}")
+        checks.append("previous_lock_status")
     return {"ok": True, "selftest": {"script": "bg_finalize.py", "checks": checks}}
 
 

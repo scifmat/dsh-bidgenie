@@ -30,7 +30,7 @@ description: BidGenie 技术方案优化（F6.4/F6.5）。当项目处于 optimi
 4. 统一口径（响应时限、自设指标、模板化开头）必须记录统一前后与涉及章节，不静默、不扩范围。
 5. 字数类按诊断定点修：先看 `wordCountDiagnostics.chaptersOverTarget` / `chaptersUnderTarget` 或审查逐章字数，只改超出目标最多的章节，不整包重写。
 6. 不渲染 png：只改章节 md、`.mmd`、`.txt`；不运行 `bg_render.py`，不在包内或临时目录留预览 png；需要预览由主 Agent 在全部修复后统一渲染一次并清理。
-7. 改完 md 必须同步 `chapter-result.wordCount`：否则 merge 的 `staleResults` 会列出「md 已改但 result 字数未回写」；先 `bg_state.py doctor` 看 stale 清单，逐章补写后合并。
+7. 改完 md 必须同步 `chapter-result.wordCount`：否则 merge 的 `staleResults` 会列出「md 已改但 result 字数未回写」；先 `bg_state.py doctor` 看 stale 清单，逐章补写后合并。字数以 `bg_chapter_merge` 回写/审查口径为准，不要用临时脚本另算。
 8. 中断恢复：优先 `send_message` 唤醒原优化子代理（保留已读章节/问题上下文），不可用再按 `_batch-state.json` / issues 重派。同一包相邻轮次优先复用同一子智能体；换包或主题变化大时新派。
 
 ## 4. 问题类型 → 修改动作

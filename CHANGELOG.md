@@ -2,6 +2,28 @@
 
 本文件记录 `dsh-bidgenie` 每个对外发布版本的变更。版本号规则见开发工作区 `docs/BidGenie-版本号与发布计划-20261128.md`；历史以 git tag + 本文件为准。
 
+## [0.1.0-alpha.14] - 2026-12-05
+
+多包验证（alpha.13）后的收尾修复：包名标签兼容、共用文件识别、前包锁定状态、优化字数口径。流程开发到此收尾。
+
+### Fixed
+
+- **多包 `packageName` 不再静默回退默认名**：`derive_package_name` 兼容 06 的「标段名称 / 包段名称 / 采购包名称 / 包名称 / 分包名称」，支持 `- 标签：值` 与 `| 标签 | 值 |` 两种写法；匹配不到时 `packageNameBasis.source=default`、`fallback=true`，prepare 返回 `packageNameWarning`，`--all-selected` 汇总 `packageNameWarnings`，提示补 06 标签或用 `answers.packageName` 覆盖。
+- **共用提取文件识别**：`bg_extract_validate` 除逐字节相同外，也识别「首部加了『与 package-1 共用』说明、正文一致」的副本，`sharedExtractionFiles` 不再为空，并标 `match=exact|shared-note`。
+- **前包锁定状态可查询**：T13 后 `state.locks.draftLocked=false`、package-1 锁定信息在 `previousLock`；`bg_finalize --status --package package-1` 现在返回 `locked=true / lockedBy=previousLock / previousLockMatches=true`，不再误报未锁定。
+- **优化字数口径**：`bg-optimize` 技能明确「字数以 `bg_chapter_merge` 回写/审查口径为准，不要用临时脚本另算」，避免 resolutionNote 字数与实测不一致。
+
+### 未改（已记录为已知/设计）
+
+- PDF 表格估算 51 vs 识别 29 属估算噪声，关键表已识别；reviewHints 已提示重点核对采购清单/评分标准。
+- F4 auto 人员/设备为通用描述：属 package-meta 的“不编造”口径，写作阶段按 08/09 具体化；如需更具体由用户/Agent 用 `record-override` 覆盖。
+- 多轮 run-manifest 并存属正常设计，验收固定引用 `_latest.json` 或本轮 runId。
+
+### Tests
+
+- 开发 35/35 测试；`bg_prepare`（06 包名标签 4 组）、`bg_extract_validate`（共用说明副本）、`bg_finalize`（previousLock）自检新增断言；`compileall`、`node --check`、13 技能 1051 行全绿。
+- 发布仓库与开发源逐文件哈希一致。
+
 ## [0.1.0-alpha.13] - 2026-12-05
 
 单包全流程验收（alpha.12）后的低风险修复：冷启动顺序、写作任务书 summary 长度、stale 误报、提取章节顺序提示。

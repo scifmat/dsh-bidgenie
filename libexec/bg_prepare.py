@@ -1400,6 +1400,17 @@ def _style_ids(kind: str) -> list[str]:
     return ids
 
 
+def _clean_package_name(value: str) -> str:
+    name = re.sub(r"\*\*|`", "", value)
+    name = re.sub(r"\s+", " ", name).strip(" 　|")
+    name = re.sub(r"（来源[:：][^）]*）\s*$", "", name).strip()
+    return name
+
+
+#: 06 里常见的包名标签；提取稿不一定恰好写「标段名称」，不能静默回退默认名。
+PACKAGE_NAME_LABELS: tuple[str, ...] = ("标段名称", "包段名称", "采购包名称", "包名称", "分包名称", "标段/包名称")
+
+
 def derive_package_name(
     *,
     texts: Mapping[str, str],
@@ -1407,15 +1418,26 @@ def derive_package_name(
     package_id: str,
     package_count: int,
 ) -> str:
-    """P1-8（VM 验收）：多包时优先取 06 提取稿「标段名称」，单包沿用项目名。"""
+    """P1-8（VM 验收）：多包时优先取 06 提取稿包名，单包沿用项目名。
+
+    alpha.14：兼容「标段名称/包段名称/采购包名称/包名称/分包名称」，同时支持
+    `- 标段名称：xxx` 与表格 `| 标段名称 | xxx |` 两种写法；匹配不到才回退默认名。
+    """
     if package_count <= 1:
         return project_name
     text_06 = str(texts.get("06") or "")
-    match = re.search(r"标段名称\s*[:：]\s*([^\n|]{2,80})", text_06)
-    if match:
-        name = re.sub(r"\s+", " ", match.group(1)).strip(" 　")
-        if name and name not in ("无", "未提及", "/", "-", "—"):
-            return name
+    labels = "|".join(re.escape(label) for label in PACKAGE_NAME_LABELS)
+    for line in text_06.splitlines():
+        table = re.match(rf"^\s*\|\s*(?:{labels})\s*\|\s*([^|]{{2,120}})\s*\|", line)
+        if table:
+            name = _clean_package_name(table.group(1))
+            if name and name not in ("无", "未提及", "/", "-", "—"):
+                return name
+        bullet = re.search(rf"(?:{labels})\s*[:：]\s*([^\n|]{{2,120}})", line)
+        if bullet:
+            name = _clean_package_name(bullet.group(1))
+            if name and name not in ("无", "未提及", "/", "-", "—"):
+                return name
     return f"{project_name}（{package_id}）"
 
 
@@ -1665,13 +1687,22 @@ def build_package_meta(
 
     created_at = str((existing_meta or {}).get("createdAt") or now)
     extensions: dict[str, Any] = {}
+    package_name_fallback = package_name_basis == "default" and package_count > 1
+    if package_name_basis == "extracted":
+        assumptions.append(f"packageName：取自 06 标段名称「{package_name}」（extracted）")
+    elif package_name_fallback:
+        assumptions.append(
+            "packageName：多包未从 06 匹配到「标段名称/包段名称/采购包名称」，使用默认名；"
+            "请在 06 补「标段名称：」或用 answers.packageName 覆盖"
+        )
     if assumptions:
         extensions["assumptions"] = assumptions
-    if package_name_basis != "default":
-        extensions["packageNameBasis"] = {"value": package_name, "source": package_name_basis}
-        if package_name_basis == "extracted":
-            assumptions.append(f"packageName：取自 06 标段名称「{package_name}」（extracted）")
-            extensions["assumptions"] = assumptions
+    if package_name_basis != "default" or package_name_fallback:
+        extensions["packageNameBasis"] = {
+            "value": package_name,
+            "source": package_name_basis,
+            **({"fallback": True} if package_name_fallback else {}),
+        }
     extensions["wordCountTier"] = {
         "value": expected_word_count,
         "knownTier": word_tier_known,
@@ -2317,6 +2348,13 @@ def prepare_project(
             "note": "资格/证书要求属商务部分，仅供用户核对；info 不阻断 F4/T3，技术方案不据此判定、不要求 Agent 补材料",
         },
         "assumptions": (meta.get("extensions") or {}).get("assumptions") or [],
+        "packageName": meta.get("packageName"),
+        "packageNameBasis": (meta.get("extensions") or {}).get("packageNameBasis"),
+        "packageNameWarning": (
+            "多包 packageName 未从 06 匹配到标段名称，已用默认名；请在 06 补「标段名称：」或用 answers.packageName 覆盖"
+            if ((meta.get("extensions") or {}).get("packageNameBasis") or {}).get("fallback")
+            else ""
+        ),
         "packageMetaBytes": meta_path.stat().st_size,
         "status": "prepared",
         "projectChanged": ["project.json"],
@@ -2949,6 +2987,28 @@ def run_selftest() -> dict[str, Any]:
     checks: list[str] = []
     tmp = tempdir.mkdtemp(prefix="bidgenie-prepare-selftest-")
     try:
+        # alpha.14 P1-1：06 包名标签兼容（标段名称/包段名称/采购包名称/表格写法）
+        name_cases = [
+            ("- 标段名称：测试项目1包", "测试项目1包"),
+            ("- 包段名称：测试项目2包", "测试项目2包"),
+            ("| 采购包名称 | 测试项目3包 |", "测试项目3包"),
+            ("- 包名称：测试项目4包（来源：第一章）", "测试项目4包"),
+        ]
+        for text_06, expected in name_cases:
+            got = derive_package_name(
+                texts={"06": text_06},
+                project_name="测试项目",
+                package_id="package-2",
+                package_count=2,
+            )
+            if got != expected:
+                raise AssertionError(f"06 包名未按标签提取：{text_06!r} -> {got!r}，期望 {expected!r}")
+        fallback_name = derive_package_name(
+            texts={"06": "无包名标签"}, project_name="测试项目", package_id="package-2", package_count=2
+        )
+        if fallback_name != "测试项目（package-2）":
+            raise AssertionError(f"06 无包名标签时默认名不正确：{fallback_name!r}")
+        checks.append("package_name_labels")
         workspace, project_dir = _build_selftest_project(tmp)
         result = prepare_project(workspace, project_dir)
         if not result.get("packageDir") or not (project_dir / result["packageDir"]).is_dir():
@@ -3339,6 +3399,11 @@ def handle(args: argparse.Namespace) -> dict[str, Any]:
         if packages:
             state_lib.set_package(workspace, project_dir, package=packages[0])
         state_after = state_lib.load_state(project_dir)
+        package_name_warnings = [
+            {"packageId": item.get("packageId"), "warning": item.get("packageNameWarning")}
+            for item in results
+            if item.get("packageNameWarning")
+        ]
         last = results[-1] if results else {}
         ready = bool(results) and bool(last.get("readyForT3"))
         # BUG-03（VM 冒烟）：auto 模式各包人员/设备推导粒度可能不同（有的包提取到具体岗位，
@@ -3374,11 +3439,13 @@ def handle(args: argparse.Namespace) -> dict[str, Any]:
             "readyForT3": bool(last.get("readyForT3")),
             "sequenceInProgress": bool(pending_packages),
             "pendingPackages": pending_packages,
+            "packageNameWarnings": package_name_warnings,
             "autoPlan": auto_plan,
             "summary": {
                 "readyForT3": bool(last.get("readyForT3")),
                 "sequenceInProgress": bool(pending_packages),
                 "finalPackage": last.get("packageId"),
+                "packageNameFallbackCount": len(package_name_warnings),
                 "pendingReason": "sequence-in-progress" if pending_packages else "",
                 "autoPlanGranularityMismatch": auto_plan["granularityMismatch"],
                 "autoPlanMismatchFields": mismatch_fields,

@@ -1344,6 +1344,21 @@ def run_selftest() -> dict[str, Any]:
         if not written or not (project_dir / "extraction" / "common" / REPORT_FILE_NAME).is_file():
             raise AssertionError("报告写盘失败")
         checks.append("report_write")
+        # alpha.14 P2-1：首部加「与 package-1 共用」说明的副本也应识别为 shared
+        shared_dir = tmp / "shared-project"
+        for package_id, note in (
+            ("package-1", ""),
+            ("package-2", "> 本文件与 package-1 共用（同一招标原文）\n\n"),
+        ):
+            target = shared_dir / "extraction" / "packages" / package_id
+            target.mkdir(parents=True)
+            (target / "07-Evaluation-Criteria.md").write_text(
+                f"# 评审标准\n\n{note}正文内容一致。\n", encoding="utf-8", newline="\n"
+            )
+        shared = detect_shared_package_files(shared_dir)
+        if len(shared) != 1 or shared[0].get("match") != "shared-note" or set(shared[0].get("packages") or []) != {"package-1", "package-2"}:
+            raise AssertionError(f"共用说明副本未被识别为 shared：{shared}")
+        checks.append("shared_note_detection")
         return {
             "ok": True,
             "selftest": {
@@ -1592,43 +1607,73 @@ def write_extraction_caveats(project_dir: Path, caveats: list[dict[str, Any]]) -
     return paths.rel_posix(project_dir, project_file) + ".extensions.extractionCaveats"
 
 
+def _shared_body_text(text: str) -> str:
+    """去掉首部「与 package-N 共用」说明行后用于判等（P2-1）。"""
+    lines = [
+        line.rstrip()
+        for line in text.splitlines()
+        if not ("共用" in line and ("package-" in line or re.search(r"与\s*\d+\s*包", line)))
+    ]
+    body = re.sub(r"\n{2,}", "\n\n", "\n".join(lines)).strip()
+    return body
+
+
 def detect_shared_package_files(project_dir: Path) -> list[dict[str, Any]]:
-    """BUG-05（VM 冒烟）：识别多包之间内容完全相同的提取文件。
+    """BUG-05（VM 冒烟）：识别多包之间内容一致的提取文件。
 
     招标文件常明确「1、2 包共用评审标准」，此时两份 07 内容逐字节一致；重复让子智能体
     各读一遍 79k 转换稿没有收益。这里只做只读提示，不阻断校验，供 Agent 复用已有文件。
+
+    alpha.14：除了逐字节相同，也识别「首部加了『与 package-1 共用』说明、正文一致」的副本，
+    否则按技能要求加说明后反而统计不到共用文件。
     """
     root = project_dir / "extraction" / "packages"
     if not root.is_dir():
         return []
-    groups: dict[str, list[dict[str, str]]] = {}
+    exact_groups: dict[tuple[str, str], list[dict[str, str]]] = {}
+    body_groups: dict[tuple[str, str], list[dict[str, str]]] = {}
     for package_dir in sorted(path for path in root.iterdir() if path.is_dir()):
         for path in sorted(package_dir.glob("*.md")):
             try:
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                text = path.read_text(encoding="utf-8-sig", errors="replace")
             except OSError:
                 continue
-            groups.setdefault(digest, []).append(
-                {
-                    "packageId": package_dir.name,
-                    "file": path.name,
-                    "path": paths.rel_posix(project_dir, path),
-                    "sha256": digest,
-                }
-            )
+            exact_digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            body_digest = hashlib.sha256(_shared_body_text(text).encode("utf-8")).hexdigest()
+            item = {"packageId": package_dir.name, "file": path.name, "path": paths.rel_posix(project_dir, path)}
+            exact_groups.setdefault((path.name, exact_digest), []).append({**item, "sha256": exact_digest})
+            body_groups.setdefault((path.name, body_digest), []).append({**item, "sha256": body_digest})
+
     shared: list[dict[str, Any]] = []
-    for files in groups.values():
+    seen_paths: set[str] = set()
+
+    def _append(files: list[dict[str, str]], *, match: str, note: str) -> None:
         packages = sorted({item["packageId"] for item in files})
-        if len(files) < 2 or len(packages) < 2:
-            continue
+        if len(files) < 2 or len(packages) < 2 or not all(item["path"] not in seen_paths for item in files):
+            return
+        seen_paths.update(item["path"] for item in files)
         shared.append(
             {
                 "file": files[0]["file"],
                 "packages": packages,
                 "paths": [item["path"] for item in files],
                 "sha256": files[0]["sha256"],
-                "note": f"{files[0]['file']} 在 {len(packages)} 个包中内容完全相同，可直接复用、无需重复提取/重读",
+                "match": match,
+                "note": note,
             }
+        )
+
+    for files in exact_groups.values():
+        _append(
+            files,
+            match="exact",
+            note=f"{files[0]['file']} 在 {len({item['packageId'] for item in files})} 个包中内容完全相同，可直接复用、无需重复提取/重读",
+        )
+    for files in body_groups.values():
+        _append(
+            files,
+            match="shared-note",
+            note=f"{files[0]['file']} 正文在 {len({item['packageId'] for item in files})} 个包中一致（仅首部共用说明不同），可直接复用",
         )
     return shared
 
