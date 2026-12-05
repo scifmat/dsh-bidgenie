@@ -636,7 +636,8 @@ def validate_file(
         result["extraSections"] = extra
         warnings.append(_warning("section_extra", report_path, f"存在非预期章节：{extra}"))
     if positions and positions != sorted(positions):
-        warnings.append(_warning("section_order", report_path, "章节顺序与模板 expectedSections 不一致"))
+        # 提取稿顺序以原文为准（模板 expectedSections 只是常见顺序）；仅记录，不报 warning。
+        result["sectionOrderMismatch"] = True
 
     # 4) 表格/正文非空
     if structure["body_chars"] < MIN_CONTENT_CHARS and not structure["tables"]:

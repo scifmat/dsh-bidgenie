@@ -291,6 +291,7 @@ def render_batch_markdown(payload: Mapping[str, Any]) -> str:
             "## 交付要求",
             "",
             "- 每章写 `chapters/_results/<chapterId>.chapter-result.json`（status/wordCount/summary/criterionRefs/figures/tables）。",
+            "- `summary` 必须 200–400 字符（`len(str)`，含标点）；少于 200 会被 merge 以 `summary_length` blocker 拒绝，写完先自检长度。",
             "- `figures[].status` 只能是 `produced` / `failed` / `skipped`；渲染前源文件已写就填 `produced`，不要写 `generated`/`done`。",
             "- 只写本批文件；不要运行 bg_render.py；不要改 outline.json。",
             "- 特殊章节不写图/表，不代填材料，不承诺已具备。",
@@ -519,6 +520,8 @@ def run_selftest() -> dict[str, Any]:
         raise AssertionError(f"任务书 meta 模板不正确：{heading}")
     if f"`{heading['firstLine']}`" not in markdown or f"`{heading['metaLine']}`" not in markdown:
         raise AssertionError("任务书未内联可复制的首行/meta 模板")
+    if "summary` 必须 200–400 字符" not in markdown:
+        raise AssertionError("任务书未写明 summary 长度硬约束（200–400 字符）")
     checks.append("payload_markdown")
     # R-13：数字+量词题注在任务书里给改写建议，并写入写作规则
     number_payload = json.loads(json.dumps(payload, ensure_ascii=False))

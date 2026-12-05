@@ -251,6 +251,20 @@ def _chapter_body_word_count(package_dir: Path, node: Mapping[str, Any]) -> int 
         return None
 
 
+#: stale 判定容差：2 字以内的上报/实测差与 60 秒内的 mtime 差属于正常写入顺序，不算 stale。
+STALE_WORD_DELTA_TOLERANCE = 2
+STALE_MTIME_TOLERANCE_SEC = 60.0
+
+
+def _is_stale_result(*, reported: int, measured: int, md_newer_seconds: float) -> bool:
+    """判断 chapter-result 是否可能落后于 md（P2-2：避免正常写入顺序被误报 stale）。"""
+    if reported <= 0 or measured <= 0:
+        return False
+    delta = abs(reported - measured)
+    material_delta = delta > STALE_WORD_DELTA_TOLERANCE
+    return (material_delta and delta / measured > 0.05) or md_newer_seconds > STALE_MTIME_TOLERANCE_SEC
+
+
 def _supplement_key(entry: Mapping[str, Any]) -> tuple[str, str]:
     """补充表去重键：优先 anchorId，其次归一化题注（同章内唯一）。"""
     chapter_id = str(entry.get("chapterId") or "")
@@ -873,17 +887,19 @@ def merge_selected(
         result_path = result_paths.get(chapter_id)
         file_path = node.get("filePath")
         md_path = package_dir / str(file_path) if isinstance(file_path, str) and file_path else None
-        md_newer = bool(
+        md_newer_seconds = 0.0
+        if (
             result_path is not None
             and md_path is not None
             and md_path.is_file()
             and result_path.is_file()
-            and md_path.stat().st_mtime > result_path.stat().st_mtime + 1.0
-        )
+        ):
+            md_newer_seconds = md_path.stat().st_mtime - result_path.stat().st_mtime
+        md_newer = md_newer_seconds > 0
         deviation_ratio = abs(reported - measured) / measured if measured > 0 else 0.0
         # P2：优化阶段子代理改 md 后可能忘记回写 chapter-result.wordCount；即使未超过
         # 20% 的硬告警阈值，也给 stale 明细，避免“表格里说已改、台账字数没变”无法发现。
-        if reported and (deviation_ratio > 0.05 or md_newer):
+        if reported and _is_stale_result(reported=reported, measured=measured, md_newer_seconds=md_newer_seconds):
             stale_results.append(
                 {
                     "chapterId": chapter_id,
@@ -1563,6 +1579,16 @@ def run_selftest() -> dict[str, Any]:
             if _normalize_figure_statuses(alias_document) != 1 or alias_document["figures"][0]["status"] != "produced":
                 raise AssertionError(f"figures.status 旧别名未归一：{alias_document}")
         checks.append("batch_selection_and_status_alias")
+        # P2-2：正常写入顺序（字数差 ≤2、mtime 差 <60s）不应误报 stale；真正落后仍要报。
+        if _is_stale_result(reported=995, measured=994, md_newer_seconds=2.0):
+            raise AssertionError("正常写入顺序被误判 stale（Δ1 字 / mtime 2s）")
+        if _is_stale_result(reported=775, measured=775, md_newer_seconds=5.0):
+            raise AssertionError("字数一致但 mtime 略新被误判 stale")
+        if not _is_stale_result(reported=900, measured=1000, md_newer_seconds=1.0):
+            raise AssertionError("10% 字数差未判 stale")
+        if not _is_stale_result(reported=1000, measured=1000, md_newer_seconds=120.0):
+            raise AssertionError("md 晚 120s 修改未判 stale")
+        checks.append("stale_tolerance")
         # T5 guard/transition（state 层）
         state_before = state_lib.load_state(project_dir)
         t5 = state_lib.perform_transition(

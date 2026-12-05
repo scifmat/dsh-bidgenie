@@ -6,6 +6,7 @@ description: BidGenie 投标人资料管理（F1 Agent 侧）。当需要创建/
 # bg-bidder（F1 投标人资料）
 
 - 进入：工作区没有投标人、没有当前投标人，或用户要新建/修改公司（自然人）资料、证书、业绩、奖惩。
+- 全新工作区（还没有 `dsh/`）：先执行 `bg_workspace.py init --workspace "<ws>" --json`，再建投标人；直接 `create` 会返回 `E_NOT_FOUND`。
 - 退出：当前投标人可用（`currentBidderId` 有效且 `bidder.json` 可解析），或资料已更新。
 - 产出：更新后的 `bidder.json` / `certificates.json` / `performance.json` / `awards-penalties.json` / `meta.json`。
 

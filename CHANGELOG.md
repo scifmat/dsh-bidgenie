@@ -2,6 +2,23 @@
 
 本文件记录 `dsh-bidgenie` 每个对外发布版本的变更。版本号规则见开发工作区 `docs/BidGenie-版本号与发布计划-20261128.md`；历史以 git tag + 本文件为准。
 
+## [0.1.0-alpha.13] - 2026-12-05
+
+单包全流程验收（alpha.12）后的低风险修复：冷启动顺序、写作任务书 summary 长度、stale 误报、提取章节顺序提示。
+
+### Fixed
+
+- **F1 冷启动顺序**：`bg-bidder` 技能明确「全新工作区先 `bg_workspace.py init`，再建投标人」，避免直接 `create` 报 `E_NOT_FOUND`；脚本行为不变（保留错误与可执行 hint，防止工作区路径写错被静默初始化）。
+- **写作任务书补 summary 硬约束**：批次任务书「交付要求」新增 `summary` 必须 200–400 字符（`len(str)` 含标点）与写完自检提示，减少 `chapter_merge` 的 `summary_length` 返工。
+- **staleResults 容差**：字数差 ≤2 字且 md/result mtime 差 ≤60s 不再误报 stale；字数差 >2 且偏差 >5%，或 mtime 晚于 60s 仍报。
+- **提取稿章节顺序不再报 warning**：以原文顺序为准（模板 `expectedSections` 只是常见顺序），保留 `sectionOrderMismatch` 记录；章节缺失仍由 `section_missing` blocker 把关。
+- **技能运行环境与锁口径**：补 Windows PowerShell 5.1 中文 JSON「落文件再读」提示；更正 cleanup 口径——`<json>.lock` 是 1 字节旁路锁（`_lib/jsonio.py` 设计），完成态仍存在属正常。
+
+### Tests
+
+- 开发 35/35 测试；`bg_write_brief` / `bg_chapter_merge` / `bg_extract_validate` 自检（新增 summary 规则与 stale 容差断言）；`compileall`、`node --check`、13 技能 1051 行全绿。
+- 发布仓库与开发源逐文件哈希一致。
+
 ## [0.1.0-alpha.12] - 2026-12-04
 
 alpha.11 验收观察项修复：字数分配回归守卫 + docx 评审表重建。

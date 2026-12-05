@@ -37,6 +37,7 @@ description: BidGenie（标代精灵）投标技术方案自动化总入口。�
 3. 找项目：未知项目先 `bg_state.py projects --workspace <ws>` 列给用户选；禁止编造路径。
 4. 不等面板「开始」信号；面板不注入会话，用户没说的不代填。
 5. 命令统一 `<pythonExe> -X utf8 <scriptsDir>/<脚本>.py ... --json`；`convert` / `prepare` / `status` / `render` 可加 `--brief` 折叠逐页/守卫/哈希明细。
+6. Windows PowerShell 5.1：中文 JSON 先 `--json` 落临时文件再 read（不要 `ConvertFrom-Json`）；章节号参数加引号；编码细节见 `references/cli.md`。
 
 ## 4. 状态与恢复
 
@@ -107,7 +108,7 @@ description: BidGenie（标代精灵）投标技术方案自动化总入口。�
 1. T9：`bg_finalize.py --lock` → `bg_state.py check --to export` → `bg_state.py transition --to export`；锁后禁写，改正文走 R4 解锁。
 2. 默认顺序：tech 导出 → tech verify → overview 导出（基于最新 tech 报告）→ overview verify → T10；任一 verify 失败即停，不进 T10。
 3. keyinfo 只在用户明确要求时导出；未导出不设门禁，导出则 `--mode keyinfo` 自检通过。
-4. 每模式只导出一次；旧版本交 `bg_finalize.py --cleanup --keep N`；F7 结束跑 `bg_outline_apply.py --cleanup` 清 `.bak` / `.lock`。
+4. 每模式只导出一次；旧版本交 `bg_finalize.py --cleanup --keep N`；F7 结束跑 `bg_outline_apply.py --cleanup` 清 `.bak` 与导出/大纲临时 `.lock`。`<json>.lock` 是 1 字节旁路锁（`_lib/jsonio.py` 设计），完成态仍存在属正常，不当残留清理。
 5. run-manifest：T1 后 `--start`；每包导出后记到**同一 runId**（复用 `<runId>.start.json`，产物 `<runId>.snapshot-<ts>.json/.md`）；T10 后 `--finalize` 写 `<runId>.json/.md`；多包时中间包 T10 后不 finalize。
 6. `dsh/run-manifests/_latest.json` 指向最新 run；验收报告引用 runId / rootHash 与 versionDrift / envRefreshedAfterStart / exitCode；运行中刷新 env-check 不算零漂移。
 7. 多包每包独立走 F4–F7；本包 completed 后 T13 切下一包（下一包已 prepare，只 `verify` + T3）。
