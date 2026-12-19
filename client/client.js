@@ -40,7 +40,7 @@ window.__ModuleLoader__.load({
     const ENV_RUN_TIMEOUT_MS = 10 * 60 * 1000 + 15000;
     // GET 会触发 Host 侧 --report（脚本超时 60s），客户端留 75s
     const ENV_GET_TIMEOUT_MS = 75000;
-    // 环境修复：plan/verify 30s（客户端留 45s）；apply Host 20 分钟（客户端留 21 分钟）
+    // 环境修复：plan/verify 30s（客户端留 45s）；apply 脚本总预算 19 分钟、Host 20 分钟（客户端留 21 分钟）
     const ENV_REPAIR_PLAN_TIMEOUT_MS = 45000;
     const ENV_REPAIR_LAST_TIMEOUT_MS = 45000;
     const ENV_REPAIR_TIMEOUT_MS = 21 * 60 * 1000;

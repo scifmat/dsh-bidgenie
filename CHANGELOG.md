@@ -2,6 +2,25 @@
 
 本文件记录 `dsh-bidgenie` 每个对外发布版本的变更。版本号规则见开发工作区 `docs/BidGenie-版本号与发布计划-20261128.md`；历史以 git tag + 本文件为准。
 
+## [0.1.0-alpha.15] - 2026-12-19
+
+环境修复网络层改造：按 VM 诊断报告修复「源选择 + 固定预算」导致的确定性失败（无 VPN / 慢速 / 403 镜像）。流程/状态机/面板主流程未改。
+
+### Fixed
+
+- **候选源可配置且显式优先**：新增 `<DSH_HOME>/data/bidgenie/config.json` 的 `pipIndexUrls`；`--index-url` → `BIDGENIE_PIP_INDEX_URL` → `PIP_INDEX_URL` → config → 本机 pip 配置 → 测速排序的镜像 → PyPI 官方（最后）。`--plan --json` 输出 `candidates`/`configPath`/`mirrors`/`timeouts`。
+- **镜像测速与 `--probe-mirrors`**：新增完整镜像表（腾讯/中科大/阿里云/华为/清华/PyPI），并发测速（Range 1MB，约 3–6s）；`<60 KB/s`/403/不可达自动源标 `skipped` 并写 `pip-skip`，不占用预算；PyPI 永远最后；显式源不跳过。
+- **两段式下载 + 离线复用**：`pip download --dest <wheels> --only-binary :all: -vv`（不清理目录，支持续传/复用）→ `pip install --no-index --find-links`；默认 wheel 目录 `<DSH_HOME>/data/bidgenie/wheels`，已有完整 wheel 时优先离线安装。
+- **预算按实测速度**：单源 `预计MB×1024/实测KBps×1.5+15s`，钳 [60,900] 秒；新增 `--total-timeout`（默认 1140s）、`--per-source-timeout`；`--timeout` 只保留文件锁等待语义（≤15s）。脚本 19min / 宿主 20min / 客户端 21min 逐层留 1min 余量。
+- **诊断精度**：`-vv` + 合并 stdout/stderr 识别 `403 Client Error` → `blocked`（带 `statusCode` 与源 URL）；`pip-attempt` 记录 `bytesDownloaded`/`kbPerSec`/`elapsedSeconds`/`timeoutSeconds`；失败 hint 列出各源实测速度、`--probe-mirrors`、config 路径与离线目录。
+- **锁竞争**：`E_BUSY` + `detail.runningJob{jobId,startedAt,elapsedSeconds}`，不再裸抛 `E_LOCK_TIMEOUT`；宿主 E_BUSY 消息带进行中 jobId。
+- **文档/数据**：`env-actions.json` 增 `mirrors`/`probe`/`timeouts`；`bidgenie` 技能 §10 修正 `--apply --item <检查项ID> --yes`、`bg_env_repair.py --verify`、源优先级/配置路径/403 归类说明。
+
+### Tests
+
+- `bg_env_repair.py --selftest` 17 项；`tests/m4/env_repair_selftest.py` 14 项（含两段式、离线复用、锁 E_BUSY+jobId、慢源跳过、403 经 stdout 归类）；全量 35/35 测试；compileall、node --check、13 技能 1054 行。
+- 真实镜像 `--probe-mirrors` 6 源测速约 6s；真实 pip 两段式（idna==3.7）成功；fake-pip 端到端验证 config 优先与自动选最快健康源。
+
 ## [0.1.0-alpha.14] - 2026-12-05
 
 多包验证（alpha.13）后的收尾修复：包名标签兼容、共用文件识别、前包锁定状态、优化字数口径。流程开发到此收尾。

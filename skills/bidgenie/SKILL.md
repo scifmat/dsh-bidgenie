@@ -131,11 +131,14 @@ description: BidGenie（标代精灵）投标技术方案自动化总入口。�
 
 用户消息含 `[BidGenie] action=repair-env` 或明确要求「修环境」时：
 
-1. `{{SCRIPTS}}/bg_env_repair.py --plan --workspace <ws> --json`。
+1. `{{SCRIPTS}}/bg_env_repair.py --plan --workspace <ws> --json`：看 `groups` 与 `candidates`（候选源顺序）。
 2. 按 `auto` / `assisted` / `manual` / `pluginDefect` 四组汇报：可修项、预计下载量（MB）与写入路径、需确认项、只能手动项、需升级插件项。
 3. 只问一次：「是否修复这 N 项？预计下载 XX MB，写入 <路径>，失败回滚。」
-4. 用户确认后 `--apply --yes --json`，再 `--verify`；只以复验结果判成功，不看安装退出码。pip 源默认清华，失败自动回退备用镜像；离线可用 `BIDGENIE_WHEELS_DIR` 或 `<DSH_HOME>/data/bidgenie/wheels` 里的 wheel。
-5. 汇报修复前后、剩余项、日志路径；失败按日志 `pip-failed` / `pip-attempt` 的 `diagnosis.kind` 说明：`network` = 网络/代理/镜像问题（可设 `BIDGENIE_PIP_INDEX_URL`），`version` = 固定版本无可用 wheel（兼容区间已自动重试）。不提权、不装系统软件、不改项目数据。
+4. 用户确认后执行（`--item` 是**检查项 ID**，不是动作 ID；`--apply` 必须带 `--item` 与 `--yes`）：
+   `{{SCRIPTS}}/bg_env_repair.py --apply --yes --item pdf_libraries --item word_com --workspace <ws> --json`。
+5. 复验用 `{{SCRIPTS}}/bg_env_repair.py --verify --workspace <ws> --json`（`bg_env_check.py` 没有 `--verify`）；只以 env-check 结果判成功。
+6. 源与预算：默认并发测速镜像（`--probe-mirrors` 可单看表格），慢源（<60KB/s）跳过；显式源优先（`--index-url` → `BIDGENIE_PIP_INDEX_URL` → `<DSH_HOME>/data/bidgenie/config.json` 的 `pipIndexUrls` → 本机 pip 配置），PyPI 官方最后；`--total-timeout` 默认 1140s，`--per-source-timeout` 默认按实测速度，`--timeout` 只是文件锁等待上限。env 变量需重启 DSH 面板才继承。
+7. 汇报修复前后、剩余项、日志路径；失败看 `pip-failed` / `pip-attempt` 的 `diagnosis.kind`：`blocked`=镜像 403/401，`network`/`timeout`=链路，`version`=无可用 wheel；给出 `--probe-mirrors` 结果与配置文件路径。不提权、不装系统软件、不改项目数据。
 
 ## 11. 沟通
 
